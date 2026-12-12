@@ -1,0 +1,25 @@
+[workspace]
+members = ["kernel"]
+exclude = ["tools/ferrite-model"]
+resolver = "3"
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+debug = false
+codegen-units = 8
+lto = "thin"
+
+[profile.release-fat]
+inherits = "release"
+debug = true
+codegen-units = 1
+lto = true
+
+[patch.crates-io]
+# Thin fork: per-address neighbor-discovery rate limit (see third_party/smoltcp/FERRITE.md).
+smoltcp = { path = "third_party/smoltcp" }
