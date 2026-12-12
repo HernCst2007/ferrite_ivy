@@ -1,6 +1,6 @@
 //! Physical page allocator: binary buddy over all RAM, plus per-page refcounts
 //! (used for copy-on-write and shared file pages).
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crate::sync::SpinLock;
 use super::{p2v, PAGE_SIZE};
 
@@ -187,6 +187,11 @@ impl Buddy {
     }
 }
 
+/// CPUID.7.0:EBX[5] (AVX2), detected once in `init` (same pattern as
+/// `HAS_INVPCID` in `mm/paging.rs`). Ivy Bridge has no AVX2: `zero_huge_hybrid`
+/// falls back to `rep stosb` there instead of executing `vmovntdq` (#UD).
+static HAS_AVX2: AtomicBool = AtomicBool::new(false);
+
 const LOW_LIMIT_PFN: usize = 1 << 20; // 4 GiB (mapped by boot_pml4)
 static mut DEFERRED_HIGH_META: bool = false;
 static mut FULL_NPAGES: usize = 0;
@@ -195,6 +200,7 @@ static mut FULL_NPAGES: usize = 0;
 /// Registers pages below 4 GiB first (before `paging::init` maps >4 GiB RAM);
 /// call `init_high(regions)` right after `paging::init`.
 pub fn init(regions: &[(u64, u64)]) {
+    HAS_AVX2.store(crate::arch::cpu::cpuid(7, 0).1 & (1 << 5) != 0, Ordering::Relaxed);
     let max = regions.iter().map(|r| r.1).max().unwrap_or(0);
     let full_npages = (max as usize).div_ceil(PAGE_SIZE);
     let full_meta_bytes = full_npages * core::mem::size_of::<PageMeta>();
@@ -409,6 +415,8 @@ pub fn zero_pages(pfn: usize, n: usize) {
 /// Saves and restores `ymm0` without `vzeroupper` in non-preemptive kernel context.
 #[inline(never)]
 pub fn zero_huge_hybrid(pfn: usize, fault_off: usize) {
+    // No AVX2 (e.g. Ivy Bridge): plain ERMS zeroing of the whole 2 MiB block.
+    if !HAS_AVX2.load(Ordering::Relaxed) { zero_pages(pfn, 512); return; }
     const HUGE_BYTES: usize = 512 * PAGE_SIZE;
     const HOT_WIN: usize = 64 * 1024;
     let base = p2v((pfn as u64) << 12);

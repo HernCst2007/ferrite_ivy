@@ -280,8 +280,11 @@ fn start_init(path: &[u8]) {
     let mut frame = arch::trap::TrapFrame::default();
     let argv = alloc::vec![path.to_vec()];
     let envp = alloc::vec![b"HOME=/".to_vec(), b"TERM=linux".to_vec()];
-    if let Err(e) = task::exec::execve(&mut frame, path, argv, envp) {
-        panic!("cannot exec init {:?}: {:?}", core::str::from_utf8(path), e);
+    if let Err(_e) = task::exec::execve(&mut frame, path, argv, envp) {
+        // No initramfs (or /init not executable): shut down cleanly instead of
+        // panicking, so a bare boot without an initrd still terminates normally.
+        println!("ferrite: init ausente ou nao executavel; desligando");
+        crate::power::poweroff(0);
     }
     t.prime(&frame);
     arch::gdt::percpu().current = saved;

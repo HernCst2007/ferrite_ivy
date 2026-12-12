@@ -8,7 +8,7 @@ The Wayland desktop environment, native apps, themes, icons, and Arch/AUR-style 
 
 ## Scope and current state
 
-Ferrite targets modern `x86-64-v3` machines (x2APIC, invariant TSC, TSC-deadline timers, `SYSCALL`/`SYSRET`, `FSGSBASE`, `PCID`/`INVPCID`, `XSAVES`, hybrid P/E-core topology) and omits legacy x86 hardware such as 8259 PIC, PIT ticks, `i386` compat, and `a.out`.
+Ferrite targets modern `x86-64-v3` machines (x2APIC, invariant TSC, TSC-deadline timers, `SYSCALL`/`SYSRET`, `FSGSBASE`, `PCID`/`INVPCID`, `XSAVES`, hybrid P/E-core topology) and omits legacy x86 hardware such as 8259 PIC, PIT ticks, `i386` compat, and `a.out`. The default build is `x86-64-v2` (Ivy Bridge+) with runtime fallbacks for CPUs without AVX2/SMAP — see [docs/HARDWARE.md](docs/HARDWARE.md).
 
 What works today:
 

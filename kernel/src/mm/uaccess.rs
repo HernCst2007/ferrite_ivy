@@ -8,19 +8,36 @@ use super::USER_END;
 
 global_asm!(r#"
 .text
+/* STAC/CLAC are #UD on CPUs without SMAP (CR4 bit 21, e.g. Ivy Bridge).
+   Chai CR4.SMAP at runtime (set by arch::smp only when supported); %r11 is
+   caller-saved and unused by every routine below. Labels stay put. */
+.macro STAC
+    mov %cr4, %r11
+    bt $21, %r11
+    jnc .Lskip\@
+    stac
+.Lskip\@:
+.endm
+.macro CLAC
+    mov %cr4, %r11
+    bt $21, %r11
+    jnc .Lskip\@
+    clac
+.Lskip\@:
+.endm
 .global uaccess_copy
 uaccess_copy:
     mov %rdx, %rcx
-    stac
+    STAC
 .global uaccess_insn
 uaccess_insn:
     rep movsb
-    clac
+    CLAC
     xor %eax, %eax
     ret
 .global uaccess_fixup
 uaccess_fixup:
-    clac
+    CLAC
     mov %rcx, %rax
     ret
 
@@ -28,16 +45,16 @@ uaccess_fixup:
 .global uaccess_copy_nofault
 uaccess_copy_nofault:
     mov %rdx, %rcx
-    stac
+    STAC
 .global uaccess_nofault_insn
 uaccess_nofault_insn:
     rep movsb
-    clac
+    CLAC
     xor %eax, %eax
     ret
 .global uaccess_nofault_fixup
 uaccess_nofault_fixup:
-    clac
+    CLAC
     mov $1, %eax
     ret
 
@@ -48,7 +65,7 @@ uaccess_copy_runs_nofault:
     jz 2f
     mov %rsi, %r8
     mov %rdx, %r9
-    stac
+    STAC
 1:  mov (%r8), %rsi
     mov 8(%r8), %rcx
 .global uaccess_runs_nofault_insn
@@ -57,12 +74,12 @@ uaccess_runs_nofault_insn:
     add $16, %r8
     dec %r9
     jnz 1b
-    clac
+    CLAC
 2:  xor %eax, %eax
     ret
 .global uaccess_runs_nofault_fixup
 uaccess_runs_nofault_fixup:
-    clac
+    CLAC
     mov $1, %eax
     ret
 
@@ -70,23 +87,23 @@ uaccess_runs_nofault_fixup:
 .global uaccess_clear
 uaccess_clear:
     xor %eax, %eax
-    stac
+    STAC
 .global uaccess_clear_s
 uaccess_clear_s:
     cmp $1, %rsi
     jne 1f
     movb $0, (%rdi)
-    clac
+    CLAC
     ret
 1:  mov %rsi, %rcx
     rep stosb
 .global uaccess_clear_e
 uaccess_clear_e:
-    clac
+    CLAC
     ret
 .global uaccess_clear_fixup
 uaccess_clear_fixup:
-    clac
+    CLAC
     mov $1, %eax
     ret
 
@@ -95,16 +112,16 @@ uaccess_clear_fixup:
 uaccess_cmpxchg32:
     mov %esi, %eax
     xor %ecx, %ecx
-    stac
+    STAC
 .global uaccess_cmpxchg_insn
 uaccess_cmpxchg_insn:
     lock cmpxchg %edx, (%rdi)
-    clac
+    CLAC
     mov %rcx, %rdx
     ret
 .global uaccess_cmpxchg_fixup
 uaccess_cmpxchg_fixup:
-    clac
+    CLAC
     mov $1, %edx
     ret
 "#, options(att_syntax));
