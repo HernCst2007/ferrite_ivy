@@ -1,0 +1,576 @@
+From 2831f88bffd76c4b71f0d369a196ba1ac1b16d72 Mon Sep 17 00:00:00 2001
+From: FreeAI <agent@freeai.local>
+Date: Sat, 12 Dec 2026 22:35:36 +0000
+Subject: [PATCH] feat: port Ferrite to x86-64-v2 (Ivy Bridge)
+
+- target-cpu=x86-64-v3 -> x86-64-v2 (.cargo/config.toml, vDSO already v2)
+- mm/frame: HAS_AVX2 (CPUID.7.0:EBX[5]) fallback to rep stosb in zero_huge_hybrid
+- mm/uaccess: STAC/CLAC macros gated on CR4.SMAP (bit 21)
+- main: clean poweroff when init is missing instead of panic
+- tests/initramfs/init + windows mkinitramfs/boot harness
+- docs/HARDWARE.md + README link, QEMU install note
+---
+ .cargo/config.toml                            |   2 +-
+ README.md                                     |   2 +-
+ docs/HARDWARE.md                              |  66 ++++++++++++
+ .../notes/2026-12-12-qemu-install.md          |  19 ++++
+ kernel/src/main.rs                            |   7 +-
+ kernel/src/mm/frame.rs                        |  10 +-
+ kernel/src/mm/uaccess.rs                      |  49 ++++++---
+ scripts/windows/boot.ps1                      | 101 ++++++++++++++++++
+ scripts/windows/mkinitramfs.ps1               |  58 ++++++++++
+ tests/initramfs/init.rs                       |  52 +++++++++
+ 10 files changed, 345 insertions(+), 21 deletions(-)
+ create mode 100644 docs/HARDWARE.md
+ create mode 100644 docs/superpowers/notes/2026-12-12-qemu-install.md
+ create mode 100644 scripts/windows/boot.ps1
+ create mode 100644 scripts/windows/mkinitramfs.ps1
+ create mode 100644 tests/initramfs/init.rs
+
+diff --git a/.cargo/config.toml b/.cargo/config.toml
+index 4f40c8b..1b2d2c4 100644
+--- a/.cargo/config.toml
++++ b/.cargo/config.toml
+@@ -2,4 +2,4 @@
+ target = "x86_64-unknown-none"
+ 
+ [target.x86_64-unknown-none]
+-rustflags = ["-C", "relocation-model=static", "-C", "code-model=kernel", "-C", "force-frame-pointers=yes", "-C", "target-cpu=x86-64-v3"]
++rustflags = ["-C", "relocation-model=static", "-C", "code-model=kernel", "-C", "force-frame-pointers=yes", "-C", "target-cpu=x86-64-v2"]
+diff --git a/README.md b/README.md
+index 6713490..c95e87b 100644
+--- a/README.md
++++ b/README.md
+@@ -8,7 +8,7 @@ The Wayland desktop environment, native apps, themes, icons, and Arch/AUR-style
+ 
+ ## Scope and current state
+ 
+-Ferrite targets modern `x86-64-v3` machines (x2APIC, invariant TSC, TSC-deadline timers, `SYSCALL`/`SYSRET`, `FSGSBASE`, `PCID`/`INVPCID`, `XSAVES`, hybrid P/E-core topology) and omits legacy x86 hardware such as 8259 PIC, PIT ticks, `i386` compat, and `a.out`.
++Ferrite targets modern `x86-64-v3` machines (x2APIC, invariant TSC, TSC-deadline timers, `SYSCALL`/`SYSRET`, `FSGSBASE`, `PCID`/`INVPCID`, `XSAVES`, hybrid P/E-core topology) and omits legacy x86 hardware such as 8259 PIC, PIT ticks, `i386` compat, and `a.out`. The default build is `x86-64-v2` (Ivy Bridge+) with runtime fallbacks for CPUs without AVX2/SMAP — see [docs/HARDWARE.md](docs/HARDWARE.md).
+ 
+ What works today:
+ 
+diff --git a/docs/HARDWARE.md b/docs/HARDWARE.md
+new file mode 100644
+index 0000000..afd9192
+--- /dev/null
++++ b/docs/HARDWARE.md
+@@ -0,0 +1,66 @@
++# Supported hardware levels
++
++Ferrite ships in two build profiles. The default (`.cargo/config.toml`) is
++**x86-64-v2**, which boots on Ivy Bridge and later; the upstream x86-64-v3
++profile remains available explicitly and does not regress.
++
++| Profile | CPUs | AVX2 2 MiB zeroing | `stac`/`clac` | Notes |
++|---|---|---|---|---|
++| `x86-64-v2` (default) | Ivy Bridge+ (i5-3570: AVX, SSE4.2, x2APIC, TSC-deadline, XSAVEOPT, PCID) | runtime-detected: `rep stosb` fallback (`frame::HAS_AVX2`) | gated on CR4.SMAP (`STAC`/`CLAC` macros in `mm/uaccess.rs`) | no AVX2/BMI2/FMA emitted by LLVM |
++| `x86-64-v3` | Haswell+ (incl. Raptor Lake) | AVX2 `vmovntdq` streaming (unchanged) | executed when SMAP is on (unchanged) | full `--config` flag set below |
++
++The vDSO (`vdso/build.sh`) is built `x86-64-v2` in both profiles: it is small
++ring-3 code that is correct on v3 hardware and avoids a second knob.
++
++## Building
++
++Requires the pinned toolchain targets on `nightly-2026-10-11`
++(`rust-toolchain.toml`): `x86_64-unknown-none` for the kernel, plus
++`x86_64-unknown-linux-gnu` for the vDSO and the test `/init`:
++
++```sh
++rustup target add x86_64-unknown-none x86_64-unknown-linux-gnu --toolchain nightly-2026-10-11
++cargo build            # x86-64-v2 (default)
++cargo build --release
++```
++
++x86-64-v3 build (RUSTFLAGS *replace* the config flags, so the full set is
++required):
++
++```sh
++cargo build --release --config 'target.x86_64-unknown-none.rustflags=["-C","relocation-model=static","-C","code-model=kernel","-C","force-frame-pointers=yes","-C","target-cpu=x86-64-v3"]'
++```
++
++Windows host (no WSL/KVM): `scripts/windows/build.ps1` puts Git's `sh` on PATH
++and falls back to `rust-lld -flavor gnu` for the vDSO link.
++
++## GPU
++
++NVIDIA Fermi (GeForce G210, CC 1.2) is **not supported**: the OpenRM 620.x
++layer never drove it, and this port does not change that. On such hardware the
++only display is the firmware framebuffer (`fbcon`, `efifb=`); there is no
++GOP/DRM desktop, Wayland, or CUDA. `--features nvidia` / `nvdriver` remain
++Haswell+/RTX-class builds only.
++
++## Verifying on QEMU (TCG, no KVM)
++
++```powershell
++powershell -File scripts\windows\mkinitramfs.ps1   # build\initramfs.cpio with /init
++powershell -File scripts\windows\boot.ps1 -Cpu IvyBridge -Initrd build\initramfs.cpio -Until "init exited"
++powershell -File scripts\windows\boot.ps1 -Cpu max -Kernel target\x86_64-unknown-none\release\ferrite -Initrd build\initramfs.cpio -Until "init exited"
++```
++
++Expected serial: `initramfs: 1 entries`, `ferrite-init: hello from Linux ABI`,
++`ferrite: init exited with status 0x0`, `QEMU_EXIT=1`. Without an initramfs the
++kernel prints `init ausente ou nao executavel; desligando` and powers off
++cleanly instead of panicking.
++
++## What each guard protects
++
++- `HAS_AVX2` (`kernel/src/mm/frame.rs`, CPUID.7.0:EBX[5]): without it,
++  `zero_huge_hybrid` executes `vmovntdq` on any 2 MiB anonymous fault → `#UD`.
++- `STAC`/`CLAC` (`kernel/src/mm/uaccess.rs`, CR4 bit 21): without it, every
++  user copy (`write(2)`, `read(2)`, …) faults with `#UD` on SMAP-less CPUs,
++  even though the kernel only sets CR4.SMAP when the CPU supports it.
++- INVPCID already had a CR3-reload fallback (`mm/paging.rs`), so Ivy Bridge
++  (PCID yes, INVPCID no) boots unchanged.
+diff --git a/docs/superpowers/notes/2026-12-12-qemu-install.md b/docs/superpowers/notes/2026-12-12-qemu-install.md
+new file mode 100644
+index 0000000..647f1a3
+--- /dev/null
++++ b/docs/superpowers/notes/2026-12-12-qemu-install.md
+@@ -0,0 +1,19 @@
++# QEMU no Windows (nota de instalação, 2026-12-12)
++
++`scripts/windows/boot.ps1` procura `qemu-system-x86_64.exe` nesta ordem:
++`%LOCALAPPDATA%\Programs\qemu`, `C:\tools\qemu`, `<repo>\build\qemu`,
++`%USERPROFILE%\tools\qemu`, e então o PATH.
++
++Sem admin, a fonte portátil é https://qemu.weilnetz.de/w64/ —
++baixar o `qemu-w64-setup-*.exe` mais recente e instalar com:
++
++```powershell
++Start-Process -Wait -ArgumentList "/S", "/D=C:\Users\<user>\tools\qemu" -FilePath .\qemu-w64-setup-*.exe
++```
++
++Alternativa se o instalador exigir elevação: extrair o zip portátil da mesma
++página para `tools\qemu` dentro do repo (ignorada pelo git via `build\`).
++
++Sem KVM no Windows, o boot roda em TCG (lento): timeouts de 600–900 s são
++esperados no harness. `-cpu IvyBridge` emula o i5-3570 (sem AVX2/SMAP/INVPCID;
++com x2APIC, TSC-deadline, XSAVEOPT e PCID).
+diff --git a/kernel/src/main.rs b/kernel/src/main.rs
+index 94003d4..e330d1a 100644
+--- a/kernel/src/main.rs
++++ b/kernel/src/main.rs
+@@ -280,8 +280,11 @@ fn start_init(path: &[u8]) {
+     let mut frame = arch::trap::TrapFrame::default();
+     let argv = alloc::vec![path.to_vec()];
+     let envp = alloc::vec![b"HOME=/".to_vec(), b"TERM=linux".to_vec()];
+-    if let Err(e) = task::exec::execve(&mut frame, path, argv, envp) {
+-        panic!("cannot exec init {:?}: {:?}", core::str::from_utf8(path), e);
++    if let Err(_e) = task::exec::execve(&mut frame, path, argv, envp) {
++        // No initramfs (or /init not executable): shut down cleanly instead of
++        // panicking, so a bare boot without an initrd still terminates normally.
++        println!("ferrite: init ausente ou nao executavel; desligando");
++        crate::power::poweroff(0);
+     }
+     t.prime(&frame);
+     arch::gdt::percpu().current = saved;
+diff --git a/kernel/src/mm/frame.rs b/kernel/src/mm/frame.rs
+index ca6579b..9715671 100644
+--- a/kernel/src/mm/frame.rs
++++ b/kernel/src/mm/frame.rs
+@@ -1,6 +1,6 @@
+ //! Physical page allocator: binary buddy over all RAM, plus per-page refcounts
+ //! (used for copy-on-write and shared file pages).
+-use core::sync::atomic::{AtomicU32, Ordering};
++use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+ use crate::sync::SpinLock;
+ use super::{p2v, PAGE_SIZE};
+ 
+@@ -187,6 +187,11 @@ impl Buddy {
+     }
+ }
+ 
++/// CPUID.7.0:EBX[5] (AVX2), detected once in `init` (same pattern as
++/// `HAS_INVPCID` in `mm/paging.rs`). Ivy Bridge has no AVX2: `zero_huge_hybrid`
++/// falls back to `rep stosb` there instead of executing `vmovntdq` (#UD).
++static HAS_AVX2: AtomicBool = AtomicBool::new(false);
++
+ const LOW_LIMIT_PFN: usize = 1 << 20; // 4 GiB (mapped by boot_pml4)
+ static mut DEFERRED_HIGH_META: bool = false;
+ static mut FULL_NPAGES: usize = 0;
+@@ -195,6 +200,7 @@ static mut FULL_NPAGES: usize = 0;
+ /// Registers pages below 4 GiB first (before `paging::init` maps >4 GiB RAM);
+ /// call `init_high(regions)` right after `paging::init`.
+ pub fn init(regions: &[(u64, u64)]) {
++    HAS_AVX2.store(crate::arch::cpu::cpuid(7, 0).1 & (1 << 5) != 0, Ordering::Relaxed);
+     let max = regions.iter().map(|r| r.1).max().unwrap_or(0);
+     let full_npages = (max as usize).div_ceil(PAGE_SIZE);
+     let full_meta_bytes = full_npages * core::mem::size_of::<PageMeta>();
+@@ -409,6 +415,8 @@ pub fn zero_pages(pfn: usize, n: usize) {
+ /// Saves and restores `ymm0` without `vzeroupper` in non-preemptive kernel context.
+ #[inline(never)]
+ pub fn zero_huge_hybrid(pfn: usize, fault_off: usize) {
++    // No AVX2 (e.g. Ivy Bridge): plain ERMS zeroing of the whole 2 MiB block.
++    if !HAS_AVX2.load(Ordering::Relaxed) { zero_pages(pfn, 512); return; }
+     const HUGE_BYTES: usize = 512 * PAGE_SIZE;
+     const HOT_WIN: usize = 64 * 1024;
+     let base = p2v((pfn as u64) << 12);
+diff --git a/kernel/src/mm/uaccess.rs b/kernel/src/mm/uaccess.rs
+index 2f0f315..7e55784 100644
+--- a/kernel/src/mm/uaccess.rs
++++ b/kernel/src/mm/uaccess.rs
+@@ -8,19 +8,36 @@ use super::USER_END;
+ 
+ global_asm!(r#"
+ .text
++/* STAC/CLAC are #UD on CPUs without SMAP (CR4 bit 21, e.g. Ivy Bridge).
++   Chai CR4.SMAP at runtime (set by arch::smp only when supported); %r11 is
++   caller-saved and unused by every routine below. Labels stay put. */
++.macro STAC
++    mov %cr4, %r11
++    bt $21, %r11
++    jnc .Lskip\@
++    stac
++.Lskip\@:
++.endm
++.macro CLAC
++    mov %cr4, %r11
++    bt $21, %r11
++    jnc .Lskip\@
++    clac
++.Lskip\@:
++.endm
+ .global uaccess_copy
+ uaccess_copy:
+     mov %rdx, %rcx
+-    stac
++    STAC
+ .global uaccess_insn
+ uaccess_insn:
+     rep movsb
+-    clac
++    CLAC
+     xor %eax, %eax
+     ret
+ .global uaccess_fixup
+ uaccess_fixup:
+-    clac
++    CLAC
+     mov %rcx, %rax
+     ret
+ 
+@@ -28,16 +45,16 @@ uaccess_fixup:
+ .global uaccess_copy_nofault
+ uaccess_copy_nofault:
+     mov %rdx, %rcx
+-    stac
++    STAC
+ .global uaccess_nofault_insn
+ uaccess_nofault_insn:
+     rep movsb
+-    clac
++    CLAC
+     xor %eax, %eax
+     ret
+ .global uaccess_nofault_fixup
+ uaccess_nofault_fixup:
+-    clac
++    CLAC
+     mov $1, %eax
+     ret
+ 
+@@ -48,7 +65,7 @@ uaccess_copy_runs_nofault:
+     jz 2f
+     mov %rsi, %r8
+     mov %rdx, %r9
+-    stac
++    STAC
+ 1:  mov (%r8), %rsi
+     mov 8(%r8), %rcx
+ .global uaccess_runs_nofault_insn
+@@ -57,12 +74,12 @@ uaccess_runs_nofault_insn:
+     add $16, %r8
+     dec %r9
+     jnz 1b
+-    clac
++    CLAC
+ 2:  xor %eax, %eax
+     ret
+ .global uaccess_runs_nofault_fixup
+ uaccess_runs_nofault_fixup:
+-    clac
++    CLAC
+     mov $1, %eax
+     ret
+ 
+@@ -70,23 +87,23 @@ uaccess_runs_nofault_fixup:
+ .global uaccess_clear
+ uaccess_clear:
+     xor %eax, %eax
+-    stac
++    STAC
+ .global uaccess_clear_s
+ uaccess_clear_s:
+     cmp $1, %rsi
+     jne 1f
+     movb $0, (%rdi)
+-    clac
++    CLAC
+     ret
+ 1:  mov %rsi, %rcx
+     rep stosb
+ .global uaccess_clear_e
+ uaccess_clear_e:
+-    clac
++    CLAC
+     ret
+ .global uaccess_clear_fixup
+ uaccess_clear_fixup:
+-    clac
++    CLAC
+     mov $1, %eax
+     ret
+ 
+@@ -95,16 +112,16 @@ uaccess_clear_fixup:
+ uaccess_cmpxchg32:
+     mov %esi, %eax
+     xor %ecx, %ecx
+-    stac
++    STAC
+ .global uaccess_cmpxchg_insn
+ uaccess_cmpxchg_insn:
+     lock cmpxchg %edx, (%rdi)
+-    clac
++    CLAC
+     mov %rcx, %rdx
+     ret
+ .global uaccess_cmpxchg_fixup
+ uaccess_cmpxchg_fixup:
+-    clac
++    CLAC
+     mov $1, %edx
+     ret
+ "#, options(att_syntax));
+diff --git a/scripts/windows/boot.ps1 b/scripts/windows/boot.ps1
+new file mode 100644
+index 0000000..6a8c7df
+--- /dev/null
++++ b/scripts/windows/boot.ps1
+@@ -0,0 +1,101 @@
++# QEMU boot harness (Windows, TCG): boots the kernel with a given CPU model,
++# waits for a serial marker, optionally takes a screendump, prints exit code.
++# Usage:
++#   boot.ps1 -Cpu IvyBridge -Initrd build\initramfs.cpio -Until "init exited"
++#   boot.ps1 -Cpu max -Shot build\fb.ppm -Until "USERSPACE"
++param(
++    [Parameter(Mandatory=$true)][string]$Cpu,
++    [string]$Kernel = "target\x86_64-unknown-none\debug\ferrite",
++    [string]$Initrd = "",
++    [string]$Until = "",
++    [string]$Shot = "",
++    [int]$TimeoutSec = 600,
++    [int]$Port = 4444
++)
++$ErrorActionPreference = "Stop"
++$Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
++Set-Location $Root
++$BuildDir = Join-Path $Root "build"
++New-Item -ItemType Directory -Force $BuildDir | Out-Null
++$Serial = Join-Path $BuildDir "last-serial.log"
++if (Test-Path $Serial) { Remove-Item $Serial -Force }
++
++$Qemu = $null
++foreach ($cand in @(
++    "$env:LOCALAPPDATA\Programs\qemu\qemu-system-x86_64.exe",
++    "C:\tools\qemu\qemu-system-x86_64.exe",
++    "$Root\build\qemu\qemu-system-x86_64.exe",
++    "$HOME\tools\qemu\qemu-system-x86_64.exe"
++)) { if (Test-Path $cand) { $Qemu = $cand; break } }
++if (-not $Qemu) {
++    $c = Get-Command qemu-system-x86_64 -ErrorAction SilentlyContinue
++    if ($c) { $Qemu = $c.Source }
++}
++if (-not $Qemu) { throw "qemu-system-x86_64 not found (see docs/superpowers/notes/2026-12-12-qemu-install.md)" }
++
++$args = @(
++    "-machine", "q35",
++    "-cpu", $Cpu,
++    "-smp", "4",
++    "-m", "2G",
++    "-vga", "std",
++    "-display", "none",
++    "-serial", "file:$Serial",
++    "-no-reboot",
++    "-device", "isa-debug-exit,iobase=0xf4,iosize=4",
++    "-monitor", "tcp:127.0.0.1:$Port,server,nowait",
++    "-kernel", $Kernel,
++    "-append", "console=ttyS0"
++)
++if ($Initrd) { $args += @("-initrd", $Initrd) }
++
++$p = Start-Process -FilePath $Qemu -ArgumentList $args -PassThru -NoNewWindow
++$deadline = (Get-Date).AddSeconds($TimeoutSec)
++$matched = $false
++while ((Get-Date) -lt $deadline) {
++    if ($p.HasExited) { break }
++    if ($Until -and (Test-Path $Serial)) {
++        if ((Get-Content $Serial -Raw -ErrorAction SilentlyContinue) -match $Until) { $matched = $true; break }
++    }
++    Start-Sleep -Milliseconds 500
++}
++
++if ($Shot -and -not $p.HasExited) {
++    try {
++        $client = New-Object Net.Sockets.TcpClient("127.0.0.1", $Port)
++        $stream = $client.GetStream()
++        $cmd = "screendump $((Resolve-Path (Split-Path $Shot -Parent)).Path)\$((Split-Path $Shot -Leaf))`n"
++        # screendump needs an absolute path QEMU can write; use the build dir.
++        $absShot = Join-Path $BuildDir "fb.ppm"
++        if (Test-Path $absShot) { Remove-Item $absShot -Force }
++        $cmd = "screendump $absShot`n"
++        $b = [Text.Encoding]::ASCII.GetBytes($cmd)
++        $stream.Write($b, 0, $b.Length); $stream.Flush()
++        Start-Sleep -Milliseconds 1500
++        $stream.Close(); $client.Close()
++    } catch { Write-Host "screendump failed: $_" }
++}
++
++if (-not $p.HasExited) {
++    try {
++        $client = New-Object Net.Sockets.TcpClient("127.0.0.1", $Port)
++        $stream = $client.GetStream()
++        $b = [Text.Encoding]::ASCII.GetBytes("quit`n")
++        $stream.Write($b, 0, $b.Length); $stream.Flush()
++        $stream.Close(); $client.Close()
++        $p.WaitForExit(5000) | Out-Null
++    } catch {}
++}
++if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
++
++Write-Host "QEMU_EXIT=$($p.ExitCode)"
++if ($Shot -and (Test-Path (Join-Path $BuildDir "fb.ppm"))) {
++    Copy-Item (Join-Path $BuildDir "fb.ppm") $Shot -Force
++    Write-Host "SHOT=$Shot ($((Get-Item $Shot).Length) bytes)"
++}
++if (Test-Path $Serial) {
++    Write-Host "--- serial (last 60 lines) ---"
++    Get-Content $Serial -Tail 60
++    if ($Until -and -not $matched) { exit 2 }
++}
++exit 0
+diff --git a/scripts/windows/mkinitramfs.ps1 b/scripts/windows/mkinitramfs.ps1
+new file mode 100644
+index 0000000..25d2fab
+--- /dev/null
++++ b/scripts/windows/mkinitramfs.ps1
+@@ -0,0 +1,58 @@
++# Builds build\initramfs.cpio (newc) containing the minimal static /init.
++# Windows counterpart of scripts/mkinitramfs.sh — no external deps.
++$ErrorActionPreference = "Stop"
++$Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
++Set-Location $Root
++$BuildDir = Join-Path $Root "build"
++New-Item -ItemType Directory -Force $BuildDir | Out-Null
++
++$Tc = (rustup which rustc --toolchain nightly-2026-10-11)
++$Obj = Join-Path $BuildDir "init.o"
++$Init = Join-Path $BuildDir "init"
++& $Tc --edition 2024 --crate-type lib --emit=obj --crate-name init `
++    --target x86_64-unknown-linux-gnu -C panic=abort -C opt-level=2 `
++    -C relocation-model=static -o $Obj "tests\initramfs\init.rs"
++if ($LASTEXITCODE -ne 0) { throw "init compile failed" }
++
++# Link statically with rust-lld (same linker vdso/build.sh falls back to).
++$Lld = $null
++if (Get-Command ld.lld -ErrorAction SilentlyContinue) { $Lld = "ld.lld" }
++else {
++    $cand = Join-Path (& $Tc --print sysroot) "lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe"
++    if (-not (Test-Path $cand)) { throw "rust-lld not found: rustup component add llvm-tools --toolchain nightly-2026-10-11" }
++    $Lld = "`"$cand`" -flavor gnu"
++}
++$cmd = "$Lld -static -nostdlib -e _start -o `"$Init`" `"$Obj`""
++Invoke-Expression $cmd
++if ($LASTEXITCODE -ne 0) { throw "init link failed" }
++
++function Newc-Entry([string]$Name, [uint32]$Mode, [byte[]]$Body) {
++    $NameBytes = [Text.Encoding]::ASCII.GetBytes($Name + "`0")
++    $ms = New-Object IO.MemoryStream
++    # 070701 + 13 fields of 8 hex digits: ino mode uid gid nlink mtime filesize
++    # devmajor devminor rdevmajor rdevminor namesize check
++    $fields = @(
++        1,                       # ino
++        $Mode,                   # mode
++        0, 0, 1, 0, $Body.Length,# uid gid nlink mtime filesize
++        0, 0, 0, 0,              # devmajor devminor rdevmajor rdevminor
++        $NameBytes.Length, 0)    # namesize (incl. NUL) check
++    $hdr = "070701" + (($fields | ForEach-Object { "{0:x8}" -f $_ }) -join "")
++    $hb = [Text.Encoding]::ASCII.GetBytes($hdr)
++    $ms.Write($hb, 0, $hb.Length)
++    $ms.Write($NameBytes, 0, $NameBytes.Length)
++    while ($ms.Position % 4 -ne 0) { $ms.WriteByte(0) }
++    $ms.Write($Body, 0, $Body.Length)
++    while ($ms.Position % 4 -ne 0) { $ms.WriteByte(0) }
++    $ms.ToArray()
++}
++
++$initBytes = [IO.File]::ReadAllBytes($Init)
++$out = New-Object IO.MemoryStream
++$e1 = Newc-Entry "init" 0x81ED $initBytes   # S_IFREG | 0755
++$out.Write($e1, 0, $e1.Length)
++$e2 = Newc-Entry "TRAILER!!!" 0 ([byte[]]@())
++$out.Write($e2, 0, $e2.Length)
++[IO.File]::WriteAllBytes((Join-Path $BuildDir "initramfs.cpio"), $out.ToArray())
++
++Write-Host "build\initramfs.cpio ($($out.Length) bytes) <- build\init ($($initBytes.Length) bytes)"
+diff --git a/tests/initramfs/init.rs b/tests/initramfs/init.rs
+new file mode 100644
+index 0000000..4060e7a
+--- /dev/null
++++ b/tests/initramfs/init.rs
+@@ -0,0 +1,52 @@
++#![no_std]
++#![no_main]
++
++// Minimal static /init for the Ivy Bridge bring-up (see
++// docs/superpowers/plans/2026-12-12-ivybridge-port.md, Task 5/6).
++//
++// It deliberately touches the two paths that #UD on x86-64-v1/v2 CPUs:
++//   1. writing to the 2 MiB-aligned block of a fresh 4 MiB anonymous mmap
++//      forces `alloc_huge_at` -> `zero_huge_hybrid` (AVX2 vmovntdq path);
++//   2. `write(2)` forces `uaccess_copy` (stac/clac path).
++// If either guard is missing the kernel dies with #UD before the marker
++// below reaches the serial; with the guards, the marker prints and the
++// kernel powers off with status 0 (QEMU_EXIT=1 via isa-debug-exit).
++use core::arch::global_asm;
++
++global_asm!(r#"
++.text
++.globl _start
++_start:
++    /* mmap(0, 4 MiB, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) */
++    xor %edi, %edi
++    mov $0x400000, %esi
++    mov $3, %edx
++    mov $0x22, %r10d
++    mov $-1, %r8
++    xor %r9d, %r9d
++    mov $9, %eax
++    syscall
++    test %rax, %rax
++    js 1f
++    /* first byte of the 2 MiB-aligned block inside the mapping */
++    mov %rax, %rcx
++    add $0x1fffff, %rcx
++    and $-0x200000, %rcx
++    movb $1, (%rcx)
++1:
++    /* write(1, msg, len) */
++    mov $1, %edi
++    lea msg(%rip), %rsi
++    mov $msg_len, %edx
++    mov $1, %eax
++    syscall
++    /* exit_group(0) */
++    xor %edi, %edi
++    mov $231, %eax
++    syscall
++2:  jmp 2b
++.section .rodata
++msg: .ascii "ferrite-init: hello from Linux ABI\n"
++.set msg_len, . - msg
++.section .note.GNU-stack,"",@progbits
++"#);
+-- 
+2.53.0
+
