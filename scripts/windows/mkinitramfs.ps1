@@ -15,15 +15,16 @@ $Init = Join-Path $BuildDir "init"
 if ($LASTEXITCODE -ne 0) { throw "init compile failed" }
 
 # Link statically with rust-lld (same linker vdso/build.sh falls back to).
-$Lld = $null
-if (Get-Command ld.lld -ErrorAction SilentlyContinue) { $Lld = "ld.lld" }
-else {
+# NOTE: no Invoke-Expression/string-built command lines here: a quoted
+# linker path plus "-flavor gnu" made PowerShell split the line and
+# report "Token '-flavor' unexpected". Call the executables directly.
+if (Get-Command ld.lld -ErrorAction SilentlyContinue) {
+    & ld.lld -static -nostdlib -e _start -o $Init $Obj
+} else {
     $cand = Join-Path (& $Tc --print sysroot) "lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe"
     if (-not (Test-Path $cand)) { throw "rust-lld not found: rustup component add llvm-tools --toolchain nightly-2026-10-11" }
-    $Lld = "`"$cand`" -flavor gnu"
+    & $cand -flavor gnu -static -nostdlib -e _start -o $Init $Obj
 }
-$cmd = "$Lld -static -nostdlib -e _start -o `"$Init`" `"$Obj`""
-Invoke-Expression $cmd
 if ($LASTEXITCODE -ne 0) { throw "init link failed" }
 
 function Newc-Entry([string]$Name, [uint32]$Mode, [byte[]]$Body) {

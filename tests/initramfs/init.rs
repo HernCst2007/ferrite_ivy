@@ -40,13 +40,22 @@ _start:
     mov $msg_len, %edx
     mov $1, %eax
     syscall
+    /* nanosleep(2 seconds): keep the screen up long enough for the harness
+       screendump (init otherwise powers off within ~30 ms of USERSPACE). */
+    lea ts(%rip), %rdi
+    xor %esi, %esi
+    mov $35, %eax
+    syscall
     /* exit_group(0) */
     xor %edi, %edi
     mov $231, %eax
     syscall
 2:  jmp 2b
 .section .rodata
+.align 8
+ts: .quad 2
+    .quad 0
 msg: .ascii "ferrite-init: hello from Linux ABI\n"
 .set msg_len, . - msg
 .section .note.GNU-stack,"",@progbits
-"#);
+"#, options(att_syntax));

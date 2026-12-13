@@ -7,6 +7,9 @@ param(
     [Parameter(Mandatory=$true)][string]$Cpu,
     [string]$Kernel = "target\x86_64-unknown-none\debug\ferrite",
     [string]$Initrd = "",
+    # fbcon is opt-in (see kernel/src/fb.rs): add "fbcon" or "console=tty0"
+    # to mirror the log to the framebuffer and get a non-blank screendump.
+    [string]$Append = "console=ttyS0",
     [string]$Until = "",
     [string]$Shot = "",
     [int]$TimeoutSec = 600,
@@ -18,38 +21,82 @@ Set-Location $Root
 $BuildDir = Join-Path $Root "build"
 New-Item -ItemType Directory -Force $BuildDir | Out-Null
 $Serial = Join-Path $BuildDir "last-serial.log"
+$QemuErr = Join-Path $BuildDir "qemu-stderr.log"
 if (Test-Path $Serial) { Remove-Item $Serial -Force }
+if (Test-Path $QemuErr) { Remove-Item $QemuErr -Force }
+
+# Resolve kernel/initrd to absolute paths BEFORE launching QEMU.
+# (Start-Process inherits the caller's cwd, not $Root, so relative
+#  -kernel/-initrd paths silently miss and QEMU exits before opening
+#  the serial file -- that was the QEMU_EXIT= / missing-log symptom.)
+function Resolve-Abs([string]$p) {
+    if ([IO.Path]::IsPathRooted($p)) { return $p }
+    return (Join-Path $Root $p)
+}
+$KernelAbs = Resolve-Abs $Kernel
+if (-not (Test-Path $KernelAbs)) { throw "kernel not found: $KernelAbs (build it first: scripts\windows\build.ps1)" }
+$InitrdAbs = ""
+if ($Initrd) {
+    $InitrdAbs = Resolve-Abs $Initrd
+    if (-not (Test-Path $InitrdAbs)) { throw "initrd not found: $InitrdAbs (build it first: scripts\windows\mkinitramfs.ps1)" }
+}
+$SerialQ = $Serial -replace '\\', '/'
 
 $Qemu = $null
 foreach ($cand in @(
+    "$env:ProgramFiles\qemu\qemu-system-x86_64.exe",
+    "${env:ProgramFiles(x86)}\qemu\qemu-system-x86_64.exe",
     "$env:LOCALAPPDATA\Programs\qemu\qemu-system-x86_64.exe",
     "C:\tools\qemu\qemu-system-x86_64.exe",
     "$Root\build\qemu\qemu-system-x86_64.exe",
     "$HOME\tools\qemu\qemu-system-x86_64.exe"
-)) { if (Test-Path $cand) { $Qemu = $cand; break } }
+)) { if ($cand -and (Test-Path $cand)) { $Qemu = $cand; break } }
 if (-not $Qemu) {
     $c = Get-Command qemu-system-x86_64 -ErrorAction SilentlyContinue
     if ($c) { $Qemu = $c.Source }
 }
 if (-not $Qemu) { throw "qemu-system-x86_64 not found (see docs/superpowers/notes/2026-12-12-qemu-install.md)" }
+Write-Host "QEMU=$Qemu"
+Write-Host "KERNEL=$KernelAbs"
+if ($InitrdAbs) { Write-Host "INITRD=$InitrdAbs" }
+Write-Host "SERIAL=$Serial"
 
-$args = @(
+$qargs = @(
     "-machine", "q35",
     "-cpu", $Cpu,
     "-smp", "4",
     "-m", "2G",
     "-vga", "std",
     "-display", "none",
-    "-serial", "file:$Serial",
+    "-serial", "file:$SerialQ",
     "-no-reboot",
     "-device", "isa-debug-exit,iobase=0xf4,iosize=4",
-    "-monitor", "tcp:127.0.0.1:$Port,server,nowait",
-    "-kernel", $Kernel,
-    "-append", "console=ttyS0"
+    "-monitor", ("tcp:127.0.0.1:{0},server,nowait" -f $Port),
+    "-kernel", $KernelAbs,
+    "-append", $Append
 )
-if ($Initrd) { $args += @("-initrd", $Initrd) }
+if ($InitrdAbs) { $qargs += @("-initrd", $InitrdAbs) }
+Write-Host "QEMU_ARGS=$($qargs -join ' ')"
+# Guard: Start-Process rejects null elements in -ArgumentList; fail with a
+# clear message naming the offending variable instead of a binding error.
+foreach ($a in $qargs) {
+    if ($null -eq $a -or $a -eq "") { throw "argumento QEMU vazio/nulo detectado (verifique \$Cpu/\$KernelAbs/\$SerialQ/\$Port acima)" }
+}
 
-$p = Start-Process -FilePath $Qemu -ArgumentList $args -PassThru -NoNewWindow
+# Launch through .NET Process (not Start-Process -PassThru): on Windows
+# PowerShell 5.1 a Start-Process handle with -RedirectStandardError never
+# exposes ExitCode, which made QEMU_EXIT empty even after a clean poweroff.
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = $Qemu
+$psi.Arguments = ($qargs | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"','\"') + '"' } else { $_ } }) -join ' '
+$psi.UseShellExecute = $false
+$psi.RedirectStandardError = $true
+$psi.WorkingDirectory = $Root
+$p = New-Object System.Diagnostics.Process
+$p.StartInfo = $psi
+[void]$p.Start()
+$stderrTask = $p.StandardError.ReadToEndAsync()
+Write-Host "QEMU_PID=$($p.Id)"
 $deadline = (Get-Date).AddSeconds($TimeoutSec)
 $matched = $false
 while ((Get-Date) -lt $deadline) {
@@ -57,18 +104,20 @@ while ((Get-Date) -lt $deadline) {
     if ($Until -and (Test-Path $Serial)) {
         if ((Get-Content $Serial -Raw -ErrorAction SilentlyContinue) -match $Until) { $matched = $true; break }
     }
-    Start-Sleep -Milliseconds 500
+    # Poll fast: userspace runs and powers off within a few hundred ms of the
+    # USERSPACE marker, so a 500 ms poll made -Shot lose the race to poweroff.
+    Start-Sleep -Milliseconds 50
 }
 
 if ($Shot -and -not $p.HasExited) {
     try {
         $client = New-Object Net.Sockets.TcpClient("127.0.0.1", $Port)
         $stream = $client.GetStream()
-        $cmd = "screendump $((Resolve-Path (Split-Path $Shot -Parent)).Path)\$((Split-Path $Shot -Leaf))`n"
-        # screendump needs an absolute path QEMU can write; use the build dir.
-        $absShot = Join-Path $BuildDir "fb.ppm"
+        # screendump straight to the requested path: copying build\fb.ppm onto
+        # itself (the documented default) used to fail and leave no file.
+        $absShot = Resolve-Abs $Shot
         if (Test-Path $absShot) { Remove-Item $absShot -Force }
-        $cmd = "screendump $absShot`n"
+        $cmd = "screendump $($absShot -replace '\\','/')`n"
         $b = [Text.Encoding]::ASCII.GetBytes($cmd)
         $stream.Write($b, 0, $b.Length); $stream.Flush()
         Start-Sleep -Milliseconds 1500
@@ -86,16 +135,31 @@ if (-not $p.HasExited) {
         $p.WaitForExit(5000) | Out-Null
     } catch {}
 }
-if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; $p.WaitForExit() | Out-Null }
 
-Write-Host "QEMU_EXIT=$($p.ExitCode)"
-if ($Shot -and (Test-Path (Join-Path $BuildDir "fb.ppm"))) {
-    Copy-Item (Join-Path $BuildDir "fb.ppm") $Shot -Force
-    Write-Host "SHOT=$Shot ($((Get-Item $Shot).Length) bytes)"
+# QEMU can exit by itself (isa-debug-exit after poweroff); reap it fully
+# before reading ExitCode so QEMU_EXIT is exact.
+if (-not $p.HasExited) { try { $p.WaitForExit() } catch {} }
+$exitCode = $p.ExitCode
+Write-Host "QEMU_EXIT=$exitCode"
+try {
+    $errTxt = $stderrTask.GetAwaiter().GetResult()
+    if ($errTxt) { Set-Content -Path $QemuErr -Value $errTxt }
+} catch {}
+if (Test-Path $QemuErr) {
+    $errTxt = Get-Content $QemuErr -Raw -ErrorAction SilentlyContinue
+    if ($errTxt) { Write-Host "--- qemu stderr ---"; Write-Host $errTxt }
+}
+if ($Shot -and (Test-Path (Resolve-Abs $Shot))) {
+    $absShot = Resolve-Abs $Shot
+    Write-Host "SHOT=$absShot ($((Get-Item $absShot).Length) bytes)"
 }
 if (Test-Path $Serial) {
     Write-Host "--- serial (last 60 lines) ---"
     Get-Content $Serial -Tail 60
     if ($Until -and -not $matched) { exit 2 }
+    exit 0
 }
-exit 0
+Write-Host "--- serial file nao criado: $Serial ---"
+Write-Host "Verifique 'build\qemu-stderr.log' acima (erro fatal do QEMU antes do boot)."
+exit 3
