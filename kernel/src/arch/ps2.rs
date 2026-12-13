@@ -20,8 +20,10 @@ const MOD_CAPS: u8 = 8;
 static MODS: AtomicU8 = AtomicU8::new(0);
 static EXT: AtomicBool = AtomicBool::new(false);
 static MOUSE: crate::sync::Once<Arc<input::InputDevice>> = crate::sync::Once::new();
-static PKT: [AtomicU8; 3] = [AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0)];
+static PKT: [AtomicU8; 4] = [AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0)];
 static PKT_IDX: AtomicUsize = AtomicUsize::new(0);
+/// Packet size: 3 bytes for a plain PS/2 mouse, 4 for an Explorer mouse.
+static PKT_SIZE: AtomicUsize = AtomicUsize::new(3);
 static BTN: AtomicU8 = AtomicU8::new(0);
 
 /// Waits for the controller's input buffer to drain (status bit 1 clear).
@@ -67,6 +69,36 @@ fn read_data() -> Option<u8> {
 fn mouse_expect_ack(c: u8) -> bool {
     if !mouse_cmd(c) { return false }
     read_data() == Some(0xFA)
+}
+
+/// Sends a controller command and reads its answer (None on timeout).
+fn probe(c: u8) -> Option<u8> {
+    if !cmd(c) { return None }
+    read_data()
+}
+
+/// Resets the keyboard (0xFF). It answers 0xAA when the self test passes.
+fn keyboard_reset() -> bool {
+    if !wait_write() { return false }
+    unsafe { outb(DATA, 0xFF) };
+    let ok = read_data() == Some(0xAA);
+    drain();
+    ok
+}
+
+/// Reads the mouse device ID (0xF2). 0x04 means a 4-byte packet.
+fn mouse_id() -> Option<u8> {
+    if !mouse_cmd(0xF2) { return None }
+    if read_data() != Some(0xFA) { return None }
+    read_data()
+}
+
+/// Formats a probe answer for the console.
+fn opt_hex(b: Option<u8>) -> alloc::string::String {
+    match b {
+        Some(v) => alloc::format!("{:02x}", v),
+        None => alloc::string::String::from("--"),
+    }
 }
 
 fn drain() {
@@ -178,7 +210,8 @@ fn mouse_byte(b: u8) {
     let i = PKT_IDX.load(Ordering::Relaxed);
     if i == 0 && b & 0x08 == 0 { return }
     PKT[i].store(b, Ordering::Relaxed);
-    if i < 2 {
+    let size = PKT_SIZE.load(Ordering::Relaxed);
+    if i + 1 < size {
         PKT_IDX.store(i + 1, Ordering::Relaxed);
         return;
     }
@@ -187,6 +220,7 @@ fn mouse_byte(b: u8) {
     let p1 = PKT[1].load(Ordering::Relaxed);
     let p2 = PKT[2].load(Ordering::Relaxed);
     if p0 & 0xC0 != 0 { return } // X/Y overflow: drop the packet
+    if size == 4 && PKT[3].load(Ordering::Relaxed) & 0xC0 != 0 { return } // Z overflow
     // Same decode as Linux (drivers/input/mouse/psmouse-base.c): the sign bits
     // of byte 0 extend the displacement to 9 bits (X sign << 4, Y sign << 3,
     // both landing on bit 8), and a zero displacement means zero - that is how
@@ -210,32 +244,34 @@ fn mouse_byte(b: u8) {
 }
 
 pub fn init() {
-    unsafe { outb(STATUS, 0xAD); outb(STATUS, 0xA7); }
+    // Disable both ports before probing them (Linux i8042: 0xAD/0xA7 + flush).
+    cmd(0xAD);
+    cmd(0xA7);
     drain();
-    if !cmd(0xAA) || read_data() != Some(0x55) {
-        crate::println!("ps2: controller sem resposta; seguindo sem teclado");
-        return;
+
+    // Every probe is independent: a mouse that does not answer must not keep
+    // the keyboard from working (Linux i8042 keeps probing after a failure).
+    let ctrl = probe(0xAA);
+    let mut kbd = probe(0xAB);
+    if kbd != Some(0x00) {
+        // The interface test can leave the keyboard confused (Linux atkbd:
+        // "the bit-twiddling when testing the io-lines of the controller may
+        // confuse the keyboard"); a full reset brings it back.
+        keyboard_reset();
+        kbd = probe(0xAB);
     }
-    if !cmd(0xAB) || read_data() != Some(0x00) || !cmd(0xA9) || read_data() != Some(0x00) {
-        crate::println!("ps2: portas sem resposta; seguindo sem teclado");
-        return;
-    }
-    if !cmd(0x20) {
-        crate::println!("ps2: controller sem resposta; seguindo sem teclado");
-        return;
-    }
-    let Some(cfg) = read_data() else {
-        crate::println!("ps2: controller sem resposta; seguindo sem teclado");
-        return;
-    };
-    // IRQ1 (keyboard) + IRQ12 (mouse) unmasked, plus translation (config bit 6)
-    // so the controller converts its set-2 codes into the set-1 tables below.
-    if !cmd_data(0x60, cfg | 0x01 | 0x02 | 0x40) {
-        crate::println!("ps2: controller sem resposta; seguindo sem teclado");
-        return;
-    }
-    cmd(0xAE);
-    cmd(0xA8);
+    let aux = probe(0xA9);
+
+    // Command byte: IRQ1 (keyboard) and IRQ12 (mouse) enabled, port clocks
+    // enabled (bits 4 and 5 cleared) and scan code translation set 2 -> set 1
+    // (bit 6), so the controller converts into the set-1 tables below.
+    let cfg = probe(0x20).unwrap_or(0);
+    let cfg = (cfg | 0x01 | 0x02 | 0x40) & !0x10 & !0x20;
+    cmd_data(0x60, cfg);
+    cmd(0xAE); // enable the keyboard interface
+    cmd(0xA8); // enable the AUX interface
+    drain();
+
     // Keyboard command goes straight to 0x60 (only 0x60 written to 0x64 means
     // "next byte is the controller config byte"). The keyboard answers 0xFA
     // (ACK), read here so it cannot be mistaken for a scancode.
@@ -256,6 +292,11 @@ pub fn init() {
     dev.rel_bits |= (1u64 << input::REL_X) | (1u64 << input::REL_Y);
     MOUSE.set(input::register(dev));
 
+    // The device ID tells the packet size: 0x04 is an Explorer mouse, whose
+    // packets carry a fourth byte (Z movement and buttons 4/5).
+    let id = mouse_id();
+    PKT_SIZE.store(if id == Some(0x04) { 4 } else { 3 }, Ordering::Relaxed);
+
     // The mouse acknowledges each command with 0xFA. That byte has bit 3 set,
     // so an unconsumed ACK would be decoded as the first byte of a movement
     // packet and shift every following packet by one byte.
@@ -263,6 +304,10 @@ pub fn init() {
         crate::println!("ps2: mouse nao respondeu; sem mouse");
     }
     drain();
+
+    crate::println!("ps2: i8042 ctrl={} kbd={} aux={} cfg={:02x} mouse={}",
+        opt_hex(ctrl), opt_hex(kbd), opt_hex(aux), cfg, opt_hex(id));
+
     crate::irq::route(1);
     crate::irq::route(12);
 }
