@@ -275,7 +275,8 @@ $LBA_PVD = 16
 $LBA_BRVD = 17
 $LBA_TERM = 18
 $LBA_CAT = 19
-$LBA_PATH = 21
+$LBA_PATH_M = 20        # big-endian path table
+$LBA_PATH_L = 21        # little-endian path table
 $LBA_ROOT = 22
 $LBA_DATA = 23
 $VOL_SECTORS = $LBA_DATA + [int]($Img.Length / $SEC)
@@ -297,8 +298,8 @@ function Dir-Record([string]$name, [int]$extent, [int]$size, [int]$flags) {
     $r[0] = [byte]$len
     Put-Both32 $r 2 $extent
     Put-Both32 $r 10 $size
-    # recording date must be a valid date; zeros read as month/day 0.
-    [Array]::Copy([byte[]]@(126, 12, 13, 0, 0, 0, 0), 0, $r, 18, 7)
+    # Recording date: YYYYMMDD in 7 bytes (ECMA-119 9.1.7).
+    [Array]::Copy([byte[]]@(50, 48, 50, 54, 49, 50, 49), 0, $r, 18, 7)
     $r[25] = [byte]$flags
     Put-Both16 $r 28 1
     $r[32] = [byte]$n.Length
@@ -320,9 +321,9 @@ Put-Both32 $pvd 80 $VOL_SECTORS
 Put-Both16 $pvd 120 1
 Put-Both16 $pvd 124 1
 Put-Both16 $pvd 128 $SEC
-Put-Both32 $pvd 132 10
-Put-Le32 $pvd 140 $LBA_PATH
-Put-Be32 $pvd 148 0
+Put-Both32 $pvd 132 12
+Put-Le32 $pvd 140 $LBA_PATH_L
+Put-Be32 $pvd 148 $LBA_PATH_M
 $rootRec = Dir-Record "`0" $LBA_ROOT $SEC 2
 [Array]::Copy($rootRec, 0, $pvd, 156, 34)
 Fill $pvd 190 318 0x20
@@ -332,7 +333,9 @@ Fill $pvd 574 702 0x20
 Fill $pvd 702 739 0x20
 Fill $pvd 739 776 0x20
 Fill $pvd 776 813 0x20
-foreach ($o in @(813, 830, 847, 864)) { Fill $pvd $o ($o + 16) 0x30 }
+# Volume dates: YYYYMMDDHHMMSScc + GMT offset (ECMA-119 9.1.13).
+$stamp = [byte[]]@(50, 48, 50, 54, 49, 50, 49, 51, 48, 48, 48, 48, 48, 48, 48, 48, 0)
+foreach ($o in @(813, 830, 847, 864)) { [Array]::Copy($stamp, 0, $pvd, $o, 17) }
 $pvd[881] = 1
 [Array]::Copy($pvd, 0, $isoBytes, $LBA_PVD * $SEC, $SEC)
 
@@ -341,8 +344,9 @@ $brvd = New-Object byte[] $SEC
 $brvd[0] = 0
 [Array]::Copy([Text.Encoding]::ASCII.GetBytes("CD001"), 0, $brvd, 1, 5)
 $brvd[6] = 1
+# Boot system identifier: "EL TORITO SPECIFICATION" zero padded to 32 bytes.
 [Array]::Copy([Text.Encoding]::ASCII.GetBytes("EL TORITO SPECIFICATION"), 0, $brvd, 7, 23)
-Fill $brvd 30 39 0x20
+Fill $brvd 30 39 0x00
 Put-Le32 $brvd 71 $LBA_CAT
 [Array]::Copy($brvd, 0, $isoBytes, $LBA_BRVD * $SEC, $SEC)
 
@@ -373,16 +377,31 @@ Put-Le16 $cat 38 ($Img.Length / 512)
 Put-Le32 $cat 40 $LBA_DATA
 [Array]::Copy($cat, 0, $isoBytes, $LBA_CAT * $SEC, $SEC)
 
-# Path table (root only) and root directory with the payload file.
-$pt = New-Object byte[] 10
-$pt[0] = 1
-Put-Le32 $pt 2 $LBA_ROOT
-Put-Le16 $pt 6 1
-[Array]::Copy($pt, 0, $isoBytes, $LBA_PATH * $SEC, 10)
+# Path tables: one record for the root, in both endiannesses (ECMA-119 9.4).
+# Record: id length, ext attr length, extent, parent number, id, padding.
+# A path table record is 12 bytes for the root: identifier length, extended
+# attribute length, extent (LE+BE), parent number (LE+BE), identifier 0x00 and
+# one padding byte.
+$ptL = New-Object byte[] 12
+$ptL[0] = 1
+Put-Le16 $ptL 2 $LBA_ROOT
+Put-Be16 $ptL 4 $LBA_ROOT
+Put-Le16 $ptL 6 1
+Put-Be16 $ptL 8 1
+[Array]::Copy($ptL, 0, $isoBytes, $LBA_PATH_L * $SEC, 12)
+$ptM = New-Object byte[] 12
+$ptM[0] = 1
+Put-Be16 $ptM 2 $LBA_ROOT
+Put-Le16 $ptM 4 $LBA_ROOT
+Put-Be16 $ptM 6 1
+Put-Le16 $ptM 8 1
+[Array]::Copy($ptM, 0, $isoBytes, $LBA_PATH_M * $SEC, 12)
 
 $rootDir = New-Object byte[] $SEC
-$dot = Dir-Record "`0" $LBA_ROOT $SEC 2
-$dotdot = Dir-Record "`1" $LBA_ROOT $SEC 2
+# The "." and ".." identifiers are the bytes 0x00 and 0x01. PowerShell has
+# no "`1" escape, so the parent record must be built from the raw byte.
+$dot = Dir-Record ([string][char]0) $LBA_ROOT $SEC 2
+$dotdot = Dir-Record ([string][char]1) $LBA_ROOT $SEC 2
 $fileRec = Dir-Record "EFIBOOT.IMG;1" $LBA_DATA $Img.Length 0
 $off = 0
 foreach ($e in @($dot, $dotdot, $fileRec)) { [Array]::Copy($e, 0, $rootDir, $off, $e.Length); $off += $e.Length }
