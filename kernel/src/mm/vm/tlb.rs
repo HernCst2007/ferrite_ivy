@@ -218,7 +218,9 @@ pub fn switch_to_kernel_mm() {
     }
     let kcr3 = paging::kernel_pml4();
     if (cpu::read_cr3() & ADDR_MASK) != kcr3 {
-        unsafe { cpu::write_cr3(kcr3 | paging::CR3_NOFLUSH) };
+        // CR3[63] is only legal when CR4.PCIDE is set (needs CPUID.1:ECX[17]).
+        let nf = if paging::has_pcid() { paging::CR3_NOFLUSH } else { 0 };
+        unsafe { cpu::write_cr3(kcr3 | nf) };
     }
     cpu::irq_restore(irq);
 }
