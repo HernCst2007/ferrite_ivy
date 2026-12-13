@@ -166,6 +166,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     nv_rs::probe();
     klog::stage(2, 5, "STORAGE, USB, NETWORK & AUDIO");
     nvme::init();
+    arch::ps2::init();
     usb::init();
     inet::init(bi.cmdline);
     sound::init();

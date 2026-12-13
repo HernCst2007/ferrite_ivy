@@ -13,7 +13,13 @@ param(
     [string]$Until = "",
     [string]$Shot = "",
     [int]$TimeoutSec = 600,
-    [int]$Port = 4444
+    [int]$Port = 4444,
+    # HMP commands (';'-separated) sent after the -Until marker matches, e.g.
+    # "sendkey h;sendkey i;sendkey ret;mouse_move 10 -5". -Then is a second
+    # serial marker waited for afterwards (proof the guest reacted).
+    [string]$Hmp = "",
+    [int]$HmpDelayMs = 200,
+    [string]$Then = ""
 )
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -107,6 +113,29 @@ while ((Get-Date) -lt $deadline) {
     # Poll fast: userspace runs and powers off within a few hundred ms of the
     # USERSPACE marker, so a 500 ms poll made -Shot lose the race to poweroff.
     Start-Sleep -Milliseconds 50
+}
+
+if ($Hmp) {
+    Start-Sleep -Milliseconds $HmpDelayMs
+    try {
+        $client = New-Object Net.Sockets.TcpClient("127.0.0.1", $Port)
+        $stream = $client.GetStream()
+        foreach ($cmd in ($Hmp -split ';')) {
+            $b = [Text.Encoding]::ASCII.GetBytes($cmd + [char]10)
+            $stream.Write($b, 0, $b.Length)
+        }
+        $stream.Flush(); Start-Sleep -Milliseconds 100
+        $stream.Close(); $client.Close()
+    } catch { Write-Host "hmp failed: $_" }
+}
+if ($Then) {
+    $matched = $false
+    while ((Get-Date) -lt $deadline) {
+        if ($p.HasExited) { break }
+        if ((Get-Content $Serial -Raw -ErrorAction SilentlyContinue) -match $Then) { $matched = $true; break }
+        Start-Sleep -Milliseconds 50
+    }
+    if (-not $matched) { Write-Host "THEN_MISS=$Then" }
 }
 
 if ($Shot -and -not $p.HasExited) {

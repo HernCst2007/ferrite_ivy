@@ -400,6 +400,8 @@ pub fn dispatch(vec: u8, from_user: bool) {
         TLB_SHOOTDOWN_VEC => { crate::mm::vm::tlb_shootdown_ipi(); eoi(); }
         SPURIOUS_VEC => {}
         v if v == IRQ_BASE + 4 => { crate::tty::serial_irq(); eoi(); }
+        v if v == IRQ_BASE + 1 => { crate::arch::ps2::keyboard_irq(); eoi(); }
+        v if v == IRQ_BASE + 12 => { crate::arch::ps2::mouse_irq(); eoi(); }
         _ => { eoi(); }
     }
     crate::time::watchdog_irq_exit(wd_idle);
