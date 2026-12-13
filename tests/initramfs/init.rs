@@ -15,9 +15,26 @@ use core::panic::PanicInfo;
 
 const SYS_READ: u64 = 0;
 const SYS_WRITE: u64 = 1;
+const SYS_OPEN: u64 = 2;
+const SYS_CLOSE: u64 = 3;
 const SYS_POLL: u64 = 7;
 const SYS_MMAP: u64 = 9;
+const SYS_IOCTL: u64 = 16;
 const SYS_EXIT_GROUP: u64 = 231;
+
+/// Linux input_event on x86-64 (24 bytes); matches kernel/src/input.rs.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Event {
+    _sec: i64,
+    _usec: i64,
+    typ: u16,
+    code: u16,
+    value: i32,
+}
+
+/// EVIOCGBIT(0, 8): capability bitmap word 0.
+const EVIOCGBIT0_8: u64 = 0x8008_4520;
 
 const POLLIN: i16 = 1;
 const IDLE_MS: i64 = 30_000;
@@ -74,6 +91,98 @@ unsafe fn idle_exit() -> ! {
     }
 }
 
+unsafe fn open_event(i: u8) -> i32 {
+    let mut path = *b"/dev/input/event0";
+    unsafe { *path.as_mut_ptr().add(16) = b'0' + i };
+    unsafe { syscall3(SYS_OPEN, path.as_ptr() as u64, 0, 0) as i32 }
+}
+
+/// First /dev/input/eventN that reports EV_REL (the PS/2 mouse).
+unsafe fn find_mouse() -> Option<i32> {
+    for i in 0..8u8 {
+        let fd = unsafe { open_event(i) };
+        if fd < 0 { continue }
+        let mut bits = [0u8; 8];
+        let r = unsafe {
+            syscall3(SYS_IOCTL, fd as u64, EVIOCGBIT0_8, bits.as_mut_ptr() as u64)
+        };
+        if r >= 0 && unsafe { *bits.as_ptr() } & 0x04 != 0 { return Some(fd) }
+        unsafe { syscall3(SYS_CLOSE, fd as u64, 0, 0); }
+    }
+    None
+}
+
+fn put(buf: &mut [u8; 64], pos: &mut usize, s: &[u8]) {
+    let mut i = 0;
+    while i < s.len() && *pos < 64 {
+        unsafe { *buf.as_mut_ptr().add(*pos) = *s.as_ptr().add(i) };
+        *pos += 1;
+        i += 1;
+    }
+}
+
+fn put_num(buf: &mut [u8; 64], pos: &mut usize, v: i32) {
+    if v < 0 { put(buf, pos, b"-"); }
+    let mut u = v.unsigned_abs();
+    let mut d = [0u8; 10];
+    let mut k = 10;
+    loop {
+        k -= 1;
+        unsafe { *d.as_mut_ptr().add(k) = b'0' + (u % 10) as u8 };
+        u /= 10;
+        if u == 0 { break }
+    }
+    put(buf, pos, unsafe { core::slice::from_raw_parts(d.as_ptr().add(k), 10 - k) });
+}
+
+unsafe fn print_mouse(dx: i32, dy: i32, btn: u32) {
+    let mut b = [0u8; 64];
+    let mut n = 0usize;
+    put(&mut b, &mut n, b"mouse dx=");
+    put_num(&mut b, &mut n, dx);
+    put(&mut b, &mut n, b" dy=");
+    put_num(&mut b, &mut n, dy);
+    put(&mut b, &mut n, b" btn=");
+    put_num(&mut b, &mut n, btn as i32);
+    put(&mut b, &mut n, b"
+");
+    unsafe { write_all(1, core::slice::from_raw_parts(b.as_ptr(), n)) };
+}
+
+/// Reads pending evdev frames and prints one line per SYN_REPORT.
+unsafe fn read_mouse(fd: i32, btn: &mut u32) {
+    let mut buf = [0u8; 24 * 16];
+    let n = unsafe { syscall3(SYS_READ, fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64) };
+    if n <= 0 { return }
+    let total = n as usize;
+    let mut off = 0usize;
+    let mut dx = 0i32;
+    let mut dy = 0i32;
+    while off + 24 <= total {
+        let ev = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(off) as *const Event) };
+        off += 24;
+        match ev.typ {
+            2 => {
+                if ev.code == 0 { dx += ev.value } else if ev.code == 1 { dy += ev.value }
+            }
+            1 => {
+                if (272..=274).contains(&ev.code) {
+                    let bit = 1u32 << (ev.code - 272);
+                    if ev.value != 0 { *btn |= bit } else { *btn &= !bit }
+                }
+            }
+            0 => {
+                if ev.code == 0 {
+                    unsafe { print_mouse(dx, dy, *btn) };
+                    dx = 0;
+                    dy = 0;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// True for a line that is just "q" (optionally CR/LF terminated).
 fn is_quit(line: &[u8]) -> bool {
     let mut n = line.len();
@@ -105,12 +214,23 @@ pub extern "C" fn init_main() -> ! {
 
         write_all(1, b"ferrite-init: hello from Linux ABI\n");
         let mut buf = [0u8; 256];
+        let mouse = find_mouse();
+        let mut btn = 0u32;
         loop {
             write_all(1, b"ferrite-init> ");
-            let mut pfd = PollFd { fd: 0, events: POLLIN, revents: 0 };
-            if syscall3(SYS_POLL, &mut pfd as *mut PollFd as u64, 1, IDLE_MS as u64) <= 0 {
+            let mut fds = [
+                PollFd { fd: 0, events: POLLIN, revents: 0 },
+                PollFd { fd: mouse.unwrap_or(-1), events: POLLIN, revents: 0 },
+            ];
+            let nfds = if mouse.is_some() { 2 } else { 1 };
+            if syscall3(SYS_POLL, fds.as_mut_ptr() as u64, nfds, IDLE_MS as u64) <= 0 {
                 idle_exit();
             }
+            if mouse.is_some() && unsafe { (*fds.as_ptr().add(1)).revents } & POLLIN != 0 {
+                unsafe { read_mouse(mouse.unwrap(), &mut btn) };
+                continue;
+            }
+            if unsafe { (*fds.as_ptr()).revents } & POLLIN == 0 { continue }
             let n = syscall3(SYS_READ, 0, buf.as_mut_ptr() as u64, buf.len() as u64);
             if n <= 0 { idle_exit(); }
             let line = core::slice::from_raw_parts(buf.as_ptr(), n as usize);

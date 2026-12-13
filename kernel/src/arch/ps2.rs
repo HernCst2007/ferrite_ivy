@@ -4,8 +4,10 @@
 //! The controller is translated to scan code set 1 (config bit 6), so the
 //! tables below are US layout set 1.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use crate::arch::cpu::{inb, outb};
+use crate::input;
 
 const DATA: u16 = 0x60;
 const STATUS: u16 = 0x64;
@@ -17,6 +19,10 @@ const MOD_CAPS: u8 = 8;
 
 static MODS: AtomicU8 = AtomicU8::new(0);
 static EXT: AtomicBool = AtomicBool::new(false);
+static MOUSE: crate::sync::Once<Arc<input::InputDevice>> = crate::sync::Once::new();
+static PKT: [AtomicU8; 3] = [AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0)];
+static PKT_IDX: AtomicUsize = AtomicUsize::new(0);
+static BTN: AtomicU8 = AtomicU8::new(0);
 
 /// Waits for the controller's input buffer to drain (status bit 1 clear).
 fn wait_write() -> bool {
@@ -43,6 +49,13 @@ fn cmd(c: u8) -> bool {
 fn cmd_data(c: u8, d: u8) -> bool {
     if !cmd(c) || !wait_write() { return false }
     unsafe { outb(DATA, d) };
+    true
+}
+
+/// Sends a byte to the AUX (mouse) port.
+fn mouse_cmd(c: u8) -> bool {
+    if !cmd(0xD4) || !wait_write() { return false }
+    unsafe { outb(DATA, c) };
     true
 }
 
@@ -134,19 +147,56 @@ fn key_byte(b: u8) {
     crate::tty::console_feed_bytes(&[c]);
 }
 
-/// Keyboard / controller data IRQ (GSI 1). Bytes are routed by the controller
-/// status bit 5 so a mouse packet delivered on this IRQ is not typed as text.
-pub fn keyboard_irq() {
+/// Drains the output buffer, routing every byte by status bit 5 (AUX = mouse).
+/// Both IRQs call this: a keyboard byte delivered on IRQ 12 (or the reverse)
+/// would otherwise be dropped or typed as garbage.
+fn drain_irq() {
     for _ in 0..16 {
         let st = unsafe { inb(STATUS) };
         if st & 0x01 == 0 { return }
         let b = unsafe { inb(DATA) };
-        if st & 0x20 != 0 { mouse_irq() } else { key_byte(b) }
+        if st & 0x20 != 0 { mouse_byte(b) } else { key_byte(b) }
     }
 }
 
-/// Mouse IRQ (GSI 12): packet decoding lives in the mouse task.
-pub fn mouse_irq() {}
+/// Keyboard / controller data IRQ (GSI 1).
+pub fn keyboard_irq() { drain_irq() }
+
+/// Mouse IRQ (GSI 12).
+pub fn mouse_irq() { drain_irq() }
+
+/// Decodes one PS/2 mouse byte. The first byte of a packet has bit 3 set, which
+/// is how a desynchronized stream gets dropped until the next real packet.
+fn mouse_byte(b: u8) {
+    let i = PKT_IDX.load(Ordering::Relaxed);
+    if i == 0 && b & 0x08 == 0 { return }
+    PKT[i].store(b, Ordering::Relaxed);
+    if i < 2 {
+        PKT_IDX.store(i + 1, Ordering::Relaxed);
+        return;
+    }
+    PKT_IDX.store(0, Ordering::Relaxed);
+    let p0 = PKT[0].load(Ordering::Relaxed);
+    let p1 = PKT[1].load(Ordering::Relaxed);
+    let p2 = PKT[2].load(Ordering::Relaxed);
+    if p0 & 0xC0 != 0 { return } // X/Y overflow: drop the packet
+    let mut dx = p1 as i32 - (((p0 & 0x10) as i32) << 4);
+    let mut dy = p2 as i32 - (((p0 & 0x20) as i32) << 4);
+    dy = -dy; // PS/2 Y grows upwards, Linux REL_Y grows downwards.
+    let cur = p0 & 0x07;
+    let prev = BTN.swap(cur, Ordering::Relaxed);
+    let Some(dev) = MOUSE.try_get() else { return };
+    let mut any = false;
+    if dx != 0 { dev.push(input::EV_REL, input::REL_X, dx); any = true; }
+    if dy != 0 { dev.push(input::EV_REL, input::REL_Y, dy); any = true; }
+    for (bit, code) in [(1u8, input::BTN_LEFT), (2, input::BTN_RIGHT), (4, input::BTN_MIDDLE)] {
+        if (prev ^ cur) & bit != 0 {
+            dev.push(input::EV_KEY, code, if cur & bit != 0 { 1 } else { 0 });
+            any = true;
+        }
+    }
+    if any { dev.push(input::EV_SYN, input::SYN_REPORT, 0); }
+}
 
 pub fn init() {
     unsafe { outb(STATUS, 0xAD); outb(STATUS, 0xA7); }
@@ -177,6 +227,21 @@ pub fn init() {
     // Keyboard command goes straight to 0x60 (only 0x60 written to 0x64 means
     // "next byte is the controller config byte").
     if wait_write() { unsafe { outb(DATA, 0xF4) }; } // enable scanning, ACK 0xFA
+
+    let mut dev = input::new_device(
+        "PS/2 Generic Mouse".into(),
+        "isa0060/serio1".into(),
+        input::InputId { bustype: input::BUS_I8042, vendor: 0x0002, product: 0x0001, version: 0 },
+    );
+    dev.ev_bits |= (1u64 << input::EV_KEY) | (1u64 << input::EV_REL);
+    dev.set_key_bit(input::BTN_LEFT);
+    dev.set_key_bit(input::BTN_RIGHT);
+    dev.set_key_bit(input::BTN_MIDDLE);
+    dev.rel_bits |= (1u64 << input::REL_X) | (1u64 << input::REL_Y);
+    MOUSE.set(input::register(dev));
+
+    mouse_cmd(0xF6); // defaults
+    mouse_cmd(0xF4); // enable data reporting
     drain();
     crate::irq::route(1);
     crate::irq::route(12);

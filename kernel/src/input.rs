@@ -54,6 +54,7 @@ pub struct InputId {
 }
 
 pub const BUS_USB: u16 = 0x03;
+pub const BUS_I8042: u16 = 0x11;
 
 const RING_CAP: usize = 2048;
 
