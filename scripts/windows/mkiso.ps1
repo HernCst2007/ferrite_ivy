@@ -239,3 +239,128 @@ $used = ([int]$script:NextCluster - 2) * $CLUSTER_BYTES
 # Parens around the product: -f binds tighter than *, otherwise the format
 # result (a string) gets repeated by the multiplication.
 Write-Host ("{0} ({1} bytes, {2} data bytes used of {3})" -f $Image, $Img.Length, $used, (($TOTAL - $DATA_START) * $BPS))
+# ---- ISO9660 + El Torito (EFI, no emulation) -------------------------------
+# The FAT image is the El Torito payload: the firmware loads it into memory
+# and runs \EFI\BOOT\BOOTX64.EFI from it. Sector count is in 512-byte units,
+# load_rba and all ISO addresses are in 2048-byte sectors.
+$SEC = 2048
+$LBA_PVD = 16
+$LBA_BRVD = 17
+$LBA_TERM = 18
+$LBA_CAT = 19
+$LBA_PATH = 21
+$LBA_ROOT = 22
+$LBA_DATA = 23
+$VOL_SECTORS = $LBA_DATA + [int]($Img.Length / $SEC)
+
+function Put-Le16([byte[]]$b, [int]$o, [int]$v) { [Array]::Copy([BitConverter]::GetBytes([uint16]$v), 0, $b, $o, 2) }
+function Put-Le32([byte[]]$b, [int]$o, [int]$v) { [Array]::Copy([BitConverter]::GetBytes([uint32]$v), 0, $b, $o, 4) }
+function Put-Be16([byte[]]$b, [int]$o, [int]$v) { $x = [BitConverter]::GetBytes([uint16]$v); [Array]::Reverse($x); [Array]::Copy($x, 0, $b, $o, 2) }
+function Put-Be32([byte[]]$b, [int]$o, [int]$v) { $x = [BitConverter]::GetBytes([uint32]$v); [Array]::Reverse($x); [Array]::Copy($x, 0, $b, $o, 4) }
+function Put-Both16([byte[]]$b, [int]$o, [int]$v) { Put-Le16 $b $o $v; Put-Be16 $b ($o + 2) $v }
+function Put-Both32([byte[]]$b, [int]$o, [int]$v) { Put-Le32 $b $o $v; Put-Be32 $b ($o + 4) $v }
+function Fill([byte[]]$b, [int]$from, [int]$to, [byte]$v) { for ($i = $from; $i -lt $to; $i++) { $b[$i] = $v } }
+
+# ISO 9660 directory record (ECMA-119 9.1).
+function Dir-Record([string]$name, [int]$extent, [int]$size, [int]$flags) {
+    $n = [Text.Encoding]::ASCII.GetBytes($name)
+    $len = 33 + $n.Length
+    if ($len % 2 -ne 0) { $len++ }
+    $r = New-Object byte[] $len
+    $r[0] = [byte]$len
+    Put-Both32 $r 2 $extent
+    Put-Both32 $r 10 $size
+    # recording date must be a valid date; zeros read as month/day 0.
+    [Array]::Copy([byte[]]@(126, 12, 13, 0, 0, 0, 0), 0, $r, 18, 7)
+    $r[25] = [byte]$flags
+    Put-Both16 $r 28 1
+    $r[32] = [byte]$n.Length
+    [Array]::Copy($n, 0, $r, 33, $n.Length)
+    return ,$r
+}
+
+$isoBytes = New-Object byte[] ($VOL_SECTORS * $SEC)
+
+# Primary Volume Descriptor.
+$pvd = New-Object byte[] $SEC
+$pvd[0] = 1
+[Array]::Copy([Text.Encoding]::ASCII.GetBytes("CD001"), 0, $pvd, 1, 5)
+$pvd[6] = 1
+Fill $pvd 8 40 0x20
+[Array]::Copy([Text.Encoding]::ASCII.GetBytes("FERRITE"), 0, $pvd, 40, 7)
+Fill $pvd 47 72 0x20
+Put-Both32 $pvd 80 $VOL_SECTORS
+Put-Both16 $pvd 120 1
+Put-Both16 $pvd 124 1
+Put-Both16 $pvd 128 $SEC
+Put-Both32 $pvd 132 10
+Put-Le32 $pvd 140 $LBA_PATH
+Put-Be32 $pvd 148 0
+$rootRec = Dir-Record "`0" $LBA_ROOT $SEC 2
+[Array]::Copy($rootRec, 0, $pvd, 156, 34)
+Fill $pvd 190 318 0x20
+Fill $pvd 318 446 0x20
+Fill $pvd 446 574 0x20
+Fill $pvd 574 702 0x20
+Fill $pvd 702 739 0x20
+Fill $pvd 739 776 0x20
+Fill $pvd 776 813 0x20
+foreach ($o in @(813, 830, 847, 864)) { Fill $pvd $o ($o + 16) 0x30 }
+$pvd[881] = 1
+[Array]::Copy($pvd, 0, $isoBytes, $LBA_PVD * $SEC, $SEC)
+
+# Boot Record Volume Descriptor pointing at the catalog.
+$brvd = New-Object byte[] $SEC
+$brvd[0] = 0
+[Array]::Copy([Text.Encoding]::ASCII.GetBytes("CD001"), 0, $brvd, 1, 5)
+$brvd[6] = 1
+[Array]::Copy([Text.Encoding]::ASCII.GetBytes("EL TORITO SPECIFICATION"), 0, $brvd, 7, 23)
+Fill $brvd 30 39 0x20
+Put-Le32 $brvd 71 $LBA_CAT
+[Array]::Copy($brvd, 0, $isoBytes, $LBA_BRVD * $SEC, $SEC)
+
+# Volume descriptor set terminator.
+$term = New-Object byte[] $SEC
+$term[0] = 255
+[Array]::Copy([Text.Encoding]::ASCII.GetBytes("CD001"), 0, $term, 1, 5)
+$term[6] = 1
+[Array]::Copy($term, 0, $isoBytes, $LBA_TERM * $SEC, $SEC)
+
+# El Torito boot catalog: validation entry + one no-emulation EFI entry.
+$cat = New-Object byte[] $SEC
+$cat[0] = 1
+$cat[1] = 0xEF
+[Array]::Copy([Text.Encoding]::ASCII.GetBytes("FERRITE"), 0, $cat, 4, 7)
+Fill $cat 11 28 0x20
+# The validation checksum covers all 16 words of the entry, signature
+# included, so the signature must be in place before summing.
+$cat[30] = 0x55
+$cat[31] = 0xAA
+$sum = 0
+for ($i = 0; $i -lt 32; $i += 2) { $sum = ($sum + [BitConverter]::ToUInt16($cat, $i)) -band 0xFFFF }
+$ck = (0x10000 - $sum) -band 0xFFFF
+$cat[28] = [byte]($ck -band 0xFF)
+$cat[29] = [byte]($ck -shr 8)
+$cat[32] = 0x88
+Put-Le16 $cat 38 ($Img.Length / 512)
+Put-Le32 $cat 40 $LBA_DATA
+[Array]::Copy($cat, 0, $isoBytes, $LBA_CAT * $SEC, $SEC)
+
+# Path table (root only) and root directory with the payload file.
+$pt = New-Object byte[] 10
+$pt[0] = 1
+Put-Le32 $pt 2 $LBA_ROOT
+Put-Le16 $pt 6 1
+[Array]::Copy($pt, 0, $isoBytes, $LBA_PATH * $SEC, 10)
+
+$rootDir = New-Object byte[] $SEC
+$dot = Dir-Record "`0" $LBA_ROOT $SEC 2
+$dotdot = Dir-Record "`1" $LBA_ROOT $SEC 2
+$fileRec = Dir-Record "EFIBOOT.IMG;1" $LBA_DATA $Img.Length 0
+$off = 0
+foreach ($e in @($dot, $dotdot, $fileRec)) { [Array]::Copy($e, 0, $rootDir, $off, $e.Length); $off += $e.Length }
+[Array]::Copy($rootDir, 0, $isoBytes, $LBA_ROOT * $SEC, $SEC)
+
+[Array]::Copy($Img, 0, $isoBytes, $LBA_DATA * $SEC, $Img.Length)
+[IO.File]::WriteAllBytes($Iso, $isoBytes)
+Write-Host ("{0} ({1} bytes, {2} sectors of {3})" -f $Iso, $isoBytes.Length, $VOL_SECTORS, $SEC)

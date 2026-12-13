@@ -19,7 +19,9 @@ param(
     # serial marker waited for afterwards (proof the guest reacted).
     [string]$Hmp = "",
     [int]$HmpDelayMs = 200,
-    [string]$Then = ""
+    [string]$Then = "",
+    # -Iso boots a UEFI ISO through OVMF instead of -kernel/-initrd.
+    [string]$Iso = ""
 )
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -39,13 +41,34 @@ function Resolve-Abs([string]$p) {
     if ([IO.Path]::IsPathRooted($p)) { return $p }
     return (Join-Path $Root $p)
 }
-$KernelAbs = Resolve-Abs $Kernel
-if (-not (Test-Path $KernelAbs)) { throw "kernel not found: $KernelAbs (build it first: scripts\windows\build.ps1)" }
+$IsoAbs = ""
+$KernelAbs = ""
 $InitrdAbs = ""
-if ($Initrd) {
-    $InitrdAbs = Resolve-Abs $Initrd
-    if (-not (Test-Path $InitrdAbs)) { throw "initrd not found: $InitrdAbs (build it first: scripts\windows\mkinitramfs.ps1)" }
+if ($Iso) {
+    $IsoAbs = Resolve-Abs $Iso
+    if (-not (Test-Path $IsoAbs)) { throw "ISO not found: $IsoAbs (build it first: scripts\windows\mkiso.ps1)" }
+} else {
+    $KernelAbs = Resolve-Abs $Kernel
+    if (-not (Test-Path $KernelAbs)) { throw "kernel not found: $KernelAbs (build it first: scripts\windows\build.ps1)" }
+    if ($Initrd) {
+        $InitrdAbs = Resolve-Abs $Initrd
+        if (-not (Test-Path $InitrdAbs)) { throw "initrd not found: $InitrdAbs (build it first: scripts\windows\mkinitramfs.ps1)" }
+    }
 }
+# OVMF: code flash from the QEMU install. No separate vars flash: this build
+# ships none, and the Debian-sized 540,672-byte image maps badly on QEMU/Windows
+# (firmware never prints anything). Code-only pflash keeps vars in RAM, which
+# is all a live boot needs. The copy lives in build\ because QEMU on Windows
+# mishandles spaces in -drive.
+if ($Iso) {
+    $FwCode = Join-Path $BuildDir "ovmf-code.fd"
+    if (-not (Test-Path $FwCode)) {
+        $src = Join-Path $env:ProgramFiles "qemu\share\edk2-x86_64-code.fd"
+        if (-not (Test-Path $src)) { throw "OVMF code flash not found: $src" }
+        Copy-Item $src $FwCode
+    }
+}
+
 $SerialQ = $Serial -replace '\\', '/'
 
 $Qemu = $null
@@ -63,7 +86,7 @@ if (-not $Qemu) {
 }
 if (-not $Qemu) { throw "qemu-system-x86_64 not found (see docs/superpowers/notes/2026-12-12-qemu-install.md)" }
 Write-Host "QEMU=$Qemu"
-Write-Host "KERNEL=$KernelAbs"
+if ($IsoAbs) { Write-Host "ISO=$IsoAbs" } else { Write-Host "KERNEL=$KernelAbs" }
 if ($InitrdAbs) { Write-Host "INITRD=$InitrdAbs" }
 Write-Host "SERIAL=$Serial"
 
@@ -77,11 +100,18 @@ $qargs = @(
     "-serial", "file:$SerialQ",
     "-no-reboot",
     "-device", "isa-debug-exit,iobase=0xf4,iosize=4",
-    "-monitor", ("tcp:127.0.0.1:{0},server,nowait" -f $Port),
-    "-kernel", $KernelAbs,
-    "-append", $Append
+    "-monitor", ("tcp:127.0.0.1:{0},server,nowait" -f $Port)
 )
-if ($InitrdAbs) { $qargs += @("-initrd", $InitrdAbs) }
+if ($IsoAbs) {
+    $qargs += @(
+        "-drive", "if=pflash,format=raw,readonly=on,file=$FwCode",
+        "-cdrom", $IsoAbs,
+        "-boot", "d"
+    )
+} else {
+    $qargs += @("-kernel", $KernelAbs, "-append", $Append)
+    if ($InitrdAbs) { $qargs += @("-initrd", $InitrdAbs) }
+}
 Write-Host "QEMU_ARGS=$($qargs -join ' ')"
 # Guard: Start-Process rejects null elements in -ArgumentList; fail with a
 # clear message naming the offending variable instead of a binding error.
