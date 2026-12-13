@@ -202,6 +202,8 @@ pub struct Uhci {
     int_pool: SpinLock<Pool>,
     /// Scheduled interrupt IN endpoints.
     pipes: SpinLock<Vec<IntrPipe>>,
+    /// HID transport discriminator of this controller (unique per controller).
+    transport: u32,
     /// Next USB address to hand out.
     next_addr: core::sync::atomic::AtomicU8,
     /// Devices found on the root hub.
@@ -343,10 +345,15 @@ impl Uhci {
     fn attach_hid(&self, dev: &Device) {
         for iface in parse_hid_interfaces(&dev.config) {
             if iface.ep == 0 { continue; }
-            if iface.protocol == 1 {
-                self.attach_keyboard(dev, &iface);
-            } else {
-                self.attach_mouse(dev, &iface);
+            match iface.protocol {
+                // Boot keyboard (protocol 1) and boot mouse (protocol 2).
+                1 => self.attach_keyboard(dev, &iface),
+                2 => self.attach_mouse(dev, &iface),
+                // Other protocols use a report descriptor the HID layer does
+                // not parse; do not register them as the wrong device.
+                other => crate::println!(
+                    "usb-uhci: dev {}: HID protocol {} not supported", dev.addr, other
+                ),
             }
         }
     }
@@ -363,7 +370,7 @@ impl Uhci {
         let setup_idle = [0x21, 0x0a, 0x00, 0x00, iface.number, 0x00, 0x00, 0x00];
         let _ = self.control_xfer(dev.addr, dev.low_speed, dev.mps, &setup_idle, false, &mut []);
 
-        let key = hid::hid_key(hid::HID_TRANSPORT_UHCI, dev.addr, iface.ep);
+        let key = hid::hid_key(self.transport, dev.addr, iface.ep);
         let name = format!("UHCI HID Keyboard");
         let phys = format!("usb-uhci-{}/input{}", dev.addr, iface.number);
         if hid::keyboard_device(key, name, phys, dev.vendor, dev.product).is_none() { return; }
@@ -417,7 +424,7 @@ impl Uhci {
         let setup_idle = [0x21, 0x0a, 0x00, 0x00, iface.number, 0x00, 0x00, 0x00];
         let _ = self.control_xfer(dev.addr, dev.low_speed, dev.mps, &setup_idle, false, &mut []);
 
-        let key = hid::hid_key(hid::HID_TRANSPORT_UHCI, dev.addr, iface.ep);
+        let key = hid::hid_key(self.transport, dev.addr, iface.ep);
         let name = format!("UHCI HID Mouse");
         let phys = format!("usb-uhci-{}/input{}", dev.addr, iface.number);
         if hid::mouse_device(key, name, phys, dev.vendor, dev.product, layout).is_none() { return; }
@@ -717,6 +724,8 @@ impl Uhci {
         }
         let setup = [0x00, 0x05, addr, 0x00, 0x00, 0x00, 0x00, 0x00];
         let _ = self.control_xfer_ex(0, low_speed, mps, &setup, false, &mut [], true);
+        // The host must wait at least 10 ms before talking to the new address.
+        delay_ms(12);
 
         // Configuration descriptor: total length first, then the whole thing.
         let mut head = [0u8; 9];
@@ -743,6 +752,8 @@ impl Uhci {
             crate::println!("usb-uhci: dev {}: SET_CONFIGURATION failed", addr);
             return None;
         }
+        // Configuration recovery time before the first interrupt transfer.
+        delay_ms(10);
 
         crate::println!(
             "usb-uhci: dev {} vid={:04x} pid={:04x} cfg=1 ls={}",
@@ -768,11 +779,21 @@ fn td_link(pa: u32, link: u32) {
     unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!((*td).link), link) }
 }
 
-/// True for PCI class code 0x0c0300 (UHCI 1.0/1.1 USB controller).
+/// PCI class code of the USB host controllers: class 0x0c, subclass 0x03.
+const USB_HC_CLASS: u32 = 0x0c0300;
+/// Programming interface of the EHCI controller (the ICH9/ICH10 report 0x0c0320).
+const EHCI_PROGIF: u32 = 0x20;
+
+/// True for a UHCI 1.0/1.1 controller (class 0x0c0300).
 fn is_uhci(dev: &Dev) -> bool {
     // dev.class is the standard 24-bit PCI class code:
     // (class << 16) | (subclass << 8) | programming interface.
-    dev.class & 0xffff00 == 0x0c0300
+    dev.class & 0xffff00 == USB_HC_CLASS && dev.class & 0xff != EHCI_PROGIF
+}
+
+/// True for an EHCI 2.0 controller (class 0x0c0320).
+fn is_ehci(dev: &Dev) -> bool {
+    dev.class & 0xffff00 == USB_HC_CLASS && dev.class & 0xff == EHCI_PROGIF
 }
 
 /// Finds the controller's I/O base. UHCI's PORTSC1 always reads back with the
@@ -788,6 +809,43 @@ fn find_io_base(dev: &Dev) -> Option<(usize, u16)> {
     None
 }
 
+/// Stops an EHCI 2.0 controller so its UHCI companion owns the ports.
+///
+/// The EHCI operational registers start at BAR0 + CAPLENGTH: USBCMD at
+/// op + 0x00, USBSTS at op + 0x04 and PORTSC1 at op + 0x44 (bit 13 marks a
+/// port owned by the UHCI companion).
+fn stop_ehci(dev: &Dev) {
+    let Some(bar) = dev.bars.iter().position(|b| b.mmio && b.addr != 0 && b.size != 0) else {
+        crate::println!("usb-ehci: ctl {}: no MMIO window", dev.name());
+        return;
+    };
+    let len = dev.bars[bar].size.clamp(0x1000, 0x20000);
+    let cap = dev.map_bar(bar, 0, len);
+    let cap_len = unsafe { core::ptr::read_volatile(cap as *const u8) } as u64;
+    let op = cap + cap_len;
+    // USBCMD = 0 clears RUN/STOP and the schedule enables.
+    unsafe { core::ptr::write_volatile(op as *mut u32, 0) };
+    // Wait for "host controller halted" (USBSTS bit 12).
+    let deadline = crate::time::now() + 100_000_000;
+    loop {
+        let sts = unsafe { core::ptr::read_volatile((op + 0x04) as *const u32) };
+        if sts & (1 << 12) != 0 { break }
+        if crate::time::now() >= deadline { break }
+        core::hint::spin_loop();
+    }
+    // Which ports the UHCI companion owns (PORTSC bit 13)?
+    let n_ports = (unsafe { core::ptr::read_volatile((cap + 0x04) as *const u32) } & 0xf) as usize;
+    let mut companion = 0u32;
+    for i in 0..n_ports.min(4) {
+        let ps = unsafe { core::ptr::read_volatile((op + 0x44 + 4 * i as u64) as *const u32) };
+        if ps & 0x2000 != 0 { companion |= 1 << i; }
+    }
+    crate::println!(
+        "usb-ehci: ctl {} stopped (UHCI companion ports={:#x})",
+        dev.name(), companion
+    );
+}
+
 /// Counts the root hub ports. PORTSC1..PORTSC4 hold one port each; the
 /// reserved bit 7 reads 1 on a real port and 0 on an unimplemented one.
 fn count_ports(io: u16) -> usize {
@@ -801,7 +859,7 @@ fn count_ports(io: u16) -> usize {
 }
 
 /// Resets and starts one controller.
-fn init_controller(dev: &Dev, io: u16) -> Option<Uhci> {
+fn init_controller(dev: &Dev, io: u16, transport: u32) -> Option<Uhci> {
     // USBLEGSUP lives in PCI config space: clear the R/WC bits so the BIOS
     // legacy emulation and SMI generation stay off (SeaBIOS writes the same
     // value). PIRQ stays disabled, this driver polls.
@@ -859,6 +917,7 @@ fn init_controller(dev: &Dev, io: u16) -> Option<Uhci> {
         qh_pool: SpinLock::new(qh_pool),
         int_pool: SpinLock::new(int_pool),
         pipes: SpinLock::new(Vec::new()),
+        transport,
         next_addr: core::sync::atomic::AtomicU8::new(1),
         devices: SpinLock::new(Vec::new()),
     })
@@ -880,6 +939,10 @@ fn poll_loop() {
 
 /// Detects, initializes and starts every UHCI controller on the bus.
 pub fn init() {
+    // The EHCI must not keep the ports: the UHCI companion drives them.
+    for dev in crate::pci::devices() {
+        if is_ehci(dev) { stop_ehci(dev); }
+    }
     for dev in crate::pci::devices() {
         if !is_uhci(dev) { continue }
         // I/O space (bit 0) + bus master (bit 2): pci::Dev::enable() only turns
@@ -891,7 +954,10 @@ pub fn init() {
             continue;
         };
         crate::println!("usb-uhci: ctl {} bar{} io={:#x}", dev.name(), bar, io);
-        match init_controller(dev, io) {
+        // Each controller gets its own HID transport id: the device address
+        // and endpoint are only unique inside one controller.
+        let transport = hid::HID_TRANSPORT_UHCI + CONTROLLERS.lock().len() as u32;
+        match init_controller(dev, io, transport) {
             Some(ctrl) => {
                 crate::println!("usb-uhci: ctl {} io={:#x} ports={}", dev.name(), io, ctrl.ports);
                 let ctrl = Arc::new(ctrl);

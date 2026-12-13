@@ -238,6 +238,7 @@ fn on_hid_report(key: u32, data: &[u8]) {
 
 /// Transport discriminators for the HID instance key.
 pub(crate) const HID_TRANSPORT_XHCI: u32 = 1;
+/// Base of the UHCI transport ids; each controller adds its own index.
 pub(crate) const HID_TRANSPORT_UHCI: u32 = 2;
 
 /// Builds the HID instance key: (transport << 16) | (device << 8) | endpoint.
