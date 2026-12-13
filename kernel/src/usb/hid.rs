@@ -17,7 +17,7 @@ use super::hid_parse::{extract_bit, extract_bits, parse_mouse_report_desc, Mouse
 use super::xhci::{Xhci, EP_INTR_IN};
 
 /// USB HID Usage Page 0x07 (Keyboard/Keypad) -> Linux `KEY_*` scancode table.
-static HID_TO_KEY: [u16; 128] = [
+pub(crate) static HID_TO_KEY: [u16; 128] = [
     0,   0,   0,   0,   30,  48,  46,  32,  // 0x00..0x07: -, -, -, -, A, B, C, D
     18,  33,  34,  35,  23,  36,  37,  38,  // 0x08..0x0F: E, F, G, H, I, J, K, L
     50,  49,  24,  25,  16,  19,  31,  20,  // 0x10..0x17: M, N, O, P, Q, R, S, T
@@ -37,7 +37,7 @@ static HID_TO_KEY: [u16; 128] = [
 ];
 
 /// HID modifier byte bit -> Linux `KEY_*` (LCtrl, LShift, LAlt, LMeta, RCtrl, RShift, RAlt, RMeta).
-static MOD_KEYS: [u16; 8] = [29, 42, 56, 125, 97, 54, 100, 126];
+pub(crate) static MOD_KEYS: [u16; 8] = [29, 42, 56, 125, 97, 54, 100, 126];
 
 enum HidKind {
     Keyboard { prev: [u8; 8], caps: bool },
@@ -45,8 +45,8 @@ enum HidKind {
 }
 
 struct HidInst {
-    slot: u8,
-    dci: u8,
+    /// Instance key: (transport << 16) | (device << 8) | endpoint.
+    key: u32,
     dev: Arc<InputDevice>,
     kind: HidKind,
 }
@@ -54,7 +54,7 @@ struct HidInst {
 static HIDS: SpinLock<Vec<HidInst>> = SpinLock::new(Vec::new());
 
 /// Translate a USB HID Usage Page 0x07 key + modifier byte into Linux VT console bytes.
-fn hid_to_vt_bytes(usage: u8, mods: u8, caps: bool, out: &mut [u8; 8]) -> usize {
+pub(crate) fn hid_to_vt_bytes(usage: u8, mods: u8, caps: bool, out: &mut [u8; 8]) -> usize {
     let shift = (mods & 0x22) != 0; // LShift | RShift
     let ctrl  = (mods & 0x11) != 0; // LCtrl | RCtrl
     let alt   = (mods & 0x44) != 0; // LAlt | RAlt
@@ -142,13 +142,13 @@ fn hid_to_vt_bytes(usage: u8, mods: u8, caps: bool, out: &mut [u8; 8]) -> usize 
     }
 }
 
-fn on_hid_report(slot: u8, dci: u8, data: &[u8]) {
+fn on_hid_report(key: u32, data: &[u8]) {
     let mut vt_feed = [0u8; 48];
     let mut vt_len = 0usize;
     let grabbed;
     {
         let mut hids = HIDS.lock();
-        let Some(h) = hids.iter_mut().find(|x| x.slot == slot && x.dci == dci) else { return };
+        let Some(h) = hids.iter_mut().find(|x| x.key == key) else { return };
         grabbed = h.dev.grabbed();
         match &mut h.kind {
             HidKind::Keyboard { prev, caps } => {
@@ -236,6 +236,73 @@ fn on_hid_report(slot: u8, dci: u8, data: &[u8]) {
     }
 }
 
+/// Transport discriminators for the HID instance key.
+pub(crate) const HID_TRANSPORT_XHCI: u32 = 1;
+pub(crate) const HID_TRANSPORT_UHCI: u32 = 2;
+
+/// Builds the HID instance key: (transport << 16) | (device << 8) | endpoint.
+pub(crate) fn hid_key(transport: u32, dev: u8, ep: u8) -> u32 {
+    (transport << 16) | ((dev as u32) << 8) | (ep as u32)
+}
+
+/// Registers a keyboard HID instance and returns its input device.
+pub(crate) fn keyboard_device(
+    key: u32,
+    name: String,
+    phys: String,
+    vid: u16,
+    pid: u16,
+) -> Option<Arc<InputDevice>> {
+    let id = InputId { bustype: BUS_USB, vendor: vid, product: pid, version: 0x0111 };
+    let mut idev = input::new_device(name, phys, id);
+    idev.ev_bits |= 1u64 << EV_KEY;
+    for &k in HID_TO_KEY.iter().chain(MOD_KEYS.iter()) {
+        if k != 0 { idev.set_key_bit(k); }
+    }
+    let dev = input::register(idev);
+    HIDS.lock().push(HidInst {
+        key,
+        dev: dev.clone(),
+        kind: HidKind::Keyboard { prev: [0; 8], caps: false },
+    });
+    Some(dev)
+}
+
+/// Registers a mouse HID instance and returns its input device.
+pub(crate) fn mouse_device(
+    key: u32,
+    name: String,
+    phys: String,
+    vid: u16,
+    pid: u16,
+    layout: MouseLayout,
+) -> Option<Arc<InputDevice>> {
+    let id = InputId { bustype: BUS_USB, vendor: vid, product: pid, version: 0x0111 };
+    let mut idev = input::new_device(name, phys, id);
+    idev.ev_bits |= (1u64 << EV_KEY) | (1u64 << EV_REL);
+    for bi in 0..8usize {
+        if let Some((_, code)) = layout.buttons[bi] {
+            idev.set_key_bit(code);
+        }
+    }
+    if layout.x.is_some() { idev.rel_bits |= 1u64 << REL_X; }
+    if layout.y.is_some() { idev.rel_bits |= 1u64 << REL_Y; }
+    if layout.wheel.is_some() { idev.rel_bits |= 1u64 << REL_WHEEL; }
+    if layout.hwheel.is_some() { idev.rel_bits |= 1u64 << REL_HWHEEL; }
+    let dev = input::register(idev);
+    HIDS.lock().push(HidInst {
+        key,
+        dev: dev.clone(),
+        kind: HidKind::Mouse { layout, prev_btns: 0 },
+    });
+    Some(dev)
+}
+
+/// Feeds a HID report into the input stack.
+pub(crate) fn feed_report(key: u32, data: &[u8]) {
+    on_hid_report(key, data)
+}
+
 pub fn attach(
     xhci: &Arc<Xhci>,
     slot: u8,
@@ -318,30 +385,16 @@ pub fn attach(
         return;
     }
 
-    let id = InputId { bustype: BUS_USB, vendor: vid, product: pid, version: 0x0111 };
     let phys = format!("usb-xhci-port{}/input{}", port, iface_num);
-    let mut idev = input::new_device(name, phys, id);
-    let kind = if protocol == 1 {
-        idev.ev_bits |= 1u64 << EV_KEY;
-        for &k in HID_TO_KEY.iter().chain(MOD_KEYS.iter()) {
-            if k != 0 { idev.set_key_bit(k); }
-        }
-        HidKind::Keyboard { prev: [0; 8], caps: false }
+    let key = hid_key(HID_TRANSPORT_XHCI, slot, dci);
+    let attached = if protocol == 1 {
+        keyboard_device(key, name, phys, vid, pid)
     } else {
         let Some(layout) = mouse_layout else { return };
-        idev.ev_bits |= (1u64 << EV_KEY) | (1u64 << EV_REL);
-        for bi in 0..8usize {
-            if let Some((_, code)) = layout.buttons[bi] {
-                idev.set_key_bit(code);
-            }
-        }
-        if layout.x.is_some() { idev.rel_bits |= 1u64 << REL_X; }
-        if layout.y.is_some() { idev.rel_bits |= 1u64 << REL_Y; }
-        if layout.wheel.is_some() { idev.rel_bits |= 1u64 << REL_WHEEL; }
-        if layout.hwheel.is_some() { idev.rel_bits |= 1u64 << REL_HWHEEL; }
-        HidKind::Mouse { layout, prev_btns: 0 }
+        mouse_device(key, name, phys, vid, pid, layout)
     };
-    let dev = input::register(idev);
-    HIDS.lock().push(HidInst { slot, dci, dev, kind });
-    xhci.start_intr_in(slot, dci, xfer_len, on_hid_report);
+    if attached.is_none() { return }
+    xhci.start_intr_in(slot, dci, xfer_len, |slot, dci, data| {
+        on_hid_report(hid_key(HID_TRANSPORT_XHCI, slot, dci), data)
+    });
 }

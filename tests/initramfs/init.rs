@@ -37,7 +37,7 @@ struct Event {
 const EVIOCGBIT0_8: u64 = 0x8008_4520;
 
 const POLLIN: i16 = 1;
-const IDLE_MS: i64 = 30_000;
+const IDLE_MS: i64 = 300_000;
 
 #[repr(C)]
 struct PollFd {
@@ -98,8 +98,10 @@ unsafe fn open_event(i: u8) -> i32 {
     unsafe { syscall3(SYS_OPEN, path.as_ptr() as u64, 0, 0) as i32 }
 }
 
-/// First /dev/input/eventN that reports EV_REL (the PS/2 mouse).
+/// /dev/input/eventN that reports EV_REL. The most recently registered
+/// one wins (the USB mouse in the UHCI test, the PS/2 mouse otherwise).
 unsafe fn find_mouse() -> Option<i32> {
+    let mut found = None;
     for i in 0..8u8 {
         let fd = unsafe { open_event(i) };
         if fd < 0 { continue }
@@ -107,10 +109,14 @@ unsafe fn find_mouse() -> Option<i32> {
         let r = unsafe {
             syscall3(SYS_IOCTL, fd as u64, EVIOCGBIT0_8, bits.as_mut_ptr() as u64)
         };
-        if r >= 0 && unsafe { *bits.as_ptr() } & 0x04 != 0 { return Some(fd) }
+        if r >= 0 && unsafe { *bits.as_ptr() } & 0x04 != 0 {
+            if let Some(prev) = found { unsafe { syscall3(SYS_CLOSE, prev as u64, 0, 0); } }
+            found = Some(fd);
+            continue;
+        }
         unsafe { syscall3(SYS_CLOSE, fd as u64, 0, 0); }
     }
-    None
+    found
 }
 
 fn put(buf: &mut [u8; 64], pos: &mut usize, s: &[u8]) {

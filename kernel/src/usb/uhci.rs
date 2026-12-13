@@ -5,8 +5,11 @@
 //! Transfers run off the controller's 1 ms frame schedule; there is no generic
 //! PCI INTx routing in the kernel, so the schedule is polled.
 
+use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use super::hid;
+use super::hid_parse::{parse_mouse_report_desc, MouseLayout};
 use crate::arch::cpu::{inw, outb, outl, outw};
 use crate::mm::{frame, p2v, PAGE_SIZE};
 use crate::pci::Dev;
@@ -74,6 +77,9 @@ const MAX_CTRL_DATA_TDS: usize = 64;
 /// Control transfer timeout in nanoseconds.
 const CTRL_TIMEOUT_NS: u64 = 500_000_000;
 
+/// Interval of the interrupt endpoint scanner (ns).
+const POLL_NS: u64 = 2_000_000;
+
 /// A UHCI transfer descriptor (16 bytes, 16-byte aligned).
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
@@ -122,6 +128,46 @@ impl Pool {
     fn reset(&mut self) { self.used = 0; }
 }
 
+/// A HID interface found in a configuration descriptor.
+struct HidInterface {
+    /// Interface number.
+    number: u8,
+    /// Interface subclass (1 = boot device).
+    subclass: u8,
+    /// Interface protocol (1 = keyboard, 2 = mouse).
+    protocol: u8,
+    /// Interrupt IN endpoint number (0 = none).
+    ep: u8,
+    /// Endpoint max packet size.
+    max_pkt: u16,
+    /// HID report descriptor length (0 = unknown).
+    rdesc_len: u16,
+}
+
+/// A scheduled interrupt IN endpoint.
+struct IntrPipe {
+    /// HID instance key.
+    key: u32,
+    /// Queue head physical address.
+    qh: u32,
+    /// Transfer descriptor physical address.
+    td: u32,
+    /// Data buffer physical address.
+    buf_pa: u32,
+    /// Data buffer virtual address.
+    buf_va: u64,
+    /// Endpoint max packet size.
+    max_pkt: usize,
+    /// USB device address.
+    addr: u8,
+    /// Endpoint number.
+    ep: u8,
+    /// Low-speed device.
+    low_speed: bool,
+    /// DATA0/DATA1 toggle state.
+    toggle: bool,
+}
+
 /// A USB device enumerated on a UHCI root hub port.
 pub struct Device {
     /// USB address assigned to the device.
@@ -152,6 +198,10 @@ pub struct Uhci {
     ctrl_pool: SpinLock<Pool>,
     /// Pool of queue heads.
     qh_pool: SpinLock<Pool>,
+    /// Pool of interrupt pipe transfer descriptors and data buffers.
+    int_pool: SpinLock<Pool>,
+    /// Scheduled interrupt IN endpoints.
+    pipes: SpinLock<Vec<IntrPipe>>,
     /// Next USB address to hand out.
     next_addr: core::sync::atomic::AtomicU8,
     /// Devices found on the root hub.
@@ -180,6 +230,16 @@ fn td_write(pa: u32, link: u32, status: u32, token: u32, buffer: u32) {
 fn td_status(pa: u32) -> u32 {
     let td = p2v(pa as u64) as *const Td;
     unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*td).status)) }
+}
+
+fn qh_link(pa: u32) -> u32 {
+    let qh = p2v(pa as u64) as *const Qh;
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*qh).link)) }
+}
+
+fn qh_element(pa: u32) -> u32 {
+    let qh = p2v(pa as u64) as *const Qh;
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*qh).element)) }
 }
 
 fn qh_set_link(pa: u32, v: u32) {
@@ -214,7 +274,232 @@ fn delay_ms(ms: u64) {
     while crate::time::now() < end { core::hint::spin_loop(); }
 }
 
+/// Parses the HID interfaces (and their interrupt IN endpoints) of a
+/// configuration descriptor.
+fn parse_hid_interfaces(config: &[u8]) -> Vec<HidInterface> {
+    let mut out = Vec::new();
+    let mut cur: Option<HidInterface> = None;
+    let mut i = 0usize;
+    while i + 1 < config.len() {
+        let len = config[i] as usize;
+        if len < 2 || i + len > config.len() { break; }
+        match config[i + 1] {
+            // Interface descriptor
+            0x04 => {
+                if let Some(iface) = cur.take() { out.push(iface); }
+                if len >= 9 && config[i + 5] == 0x03 {
+                    cur = Some(HidInterface {
+                        number: config[i + 2],
+                        subclass: config[i + 6],
+                        protocol: config[i + 7],
+                        ep: 0,
+                        max_pkt: 0,
+                        rdesc_len: 0,
+                    });
+                }
+            }
+            // HID descriptor: report descriptor length
+            0x21 => {
+                if let Some(iface) = cur.as_mut() {
+                    if len >= 9 && config[i + 6] == 0x22 {
+                        iface.rdesc_len = u16::from_le_bytes([config[i + 7], config[i + 8]]);
+                    }
+                }
+            }
+            // Endpoint descriptor
+            0x05 => {
+                if let Some(iface) = cur.as_mut() {
+                    if len >= 7 && config[i + 2] & 0x80 != 0 && config[i + 3] & 3 == 3 {
+                        iface.ep = config[i + 2] & 0x0f;
+                        iface.max_pkt = u16::from_le_bytes([config[i + 4], config[i + 5]]);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += len;
+    }
+    if let Some(iface) = cur.take() { out.push(iface); }
+    out
+}
+
+/// Re-arms an interrupt pipe transfer descriptor.
+fn rearm(p: &mut IntrPipe) {
+    let ls = if p.low_speed { TD_LS } else { 0 };
+    td_write(
+        p.td,
+        PTR_TERM,
+        TD_C_ERR | TD_ACTIVE | ls,
+        token(p.max_pkt, p.toggle, p.ep, p.addr, PID_IN),
+        p.buf_pa,
+    );
+    // The controller moved the queue head element to TERM when the transfer
+    // completed; point it back at the descriptor.
+    qh_set_element(p.qh, p.td);
+}
+
 impl Uhci {
+    /// Sets up the HID interfaces of an enumerated device.
+    fn attach_hid(&self, dev: &Device) {
+        for iface in parse_hid_interfaces(&dev.config) {
+            if iface.ep == 0 { continue; }
+            if iface.protocol == 1 {
+                self.attach_keyboard(dev, &iface);
+            } else {
+                self.attach_mouse(dev, &iface);
+            }
+        }
+    }
+
+    /// Boot keyboard: SET_PROTOCOL(0) + SET_IDLE(0) and a polled interrupt IN.
+    fn attach_keyboard(&self, dev: &Device, iface: &HidInterface) {
+        // Boot protocol (uniform 8 byte reports).
+        let setup_proto = [0x21, 0x0b, 0x00, 0x00, iface.number, 0x00, 0x00, 0x00];
+        if self.control_xfer(dev.addr, dev.low_speed, dev.mps, &setup_proto, false, &mut []).is_none() {
+            crate::println!("usb-uhci: dev {}: SET_PROTOCOL failed", dev.addr);
+            return;
+        }
+        // Report only on state change.
+        let setup_idle = [0x21, 0x0a, 0x00, 0x00, iface.number, 0x00, 0x00, 0x00];
+        let _ = self.control_xfer(dev.addr, dev.low_speed, dev.mps, &setup_idle, false, &mut []);
+
+        let key = hid::hid_key(hid::HID_TRANSPORT_UHCI, dev.addr, iface.ep);
+        let name = format!("UHCI HID Keyboard");
+        let phys = format!("usb-uhci-{}/input{}", dev.addr, iface.number);
+        if hid::keyboard_device(key, name, phys, dev.vendor, dev.product).is_none() { return; }
+        if self.schedule_interrupt(dev, iface, key).is_none() {
+            crate::println!("usb-uhci: dev {}: cannot schedule interrupt endpoint", dev.addr);
+            return;
+        }
+        crate::println!(
+            "usb-uhci: hid keyboard dev={} ep={} maxpkt={} ls={}",
+            dev.addr, iface.ep, iface.max_pkt, dev.low_speed as u8
+        );
+    }
+
+    /// Mouse: report descriptor (or boot fallback) + polled interrupt IN.
+    fn attach_mouse(&self, dev: &Device, iface: &HidInterface) {
+        // The real report descriptor gives the button/axis layout; without it
+        // only the boot layout (buttons, dx, dy) is known.
+        let mut parsed: Option<MouseLayout> = None;
+        if iface.rdesc_len > 0 {
+            let req_len = (iface.rdesc_len as usize).min(256);
+            let mut rdesc = alloc::vec![0u8; req_len];
+            let setup = [
+                0x81, 0x06, 0x00, 0x22, iface.number, 0x00,
+                req_len as u8, (req_len >> 8) as u8,
+            ];
+            if let Some(got) = self.control_xfer(dev.addr, dev.low_speed, dev.mps, &setup, true, &mut rdesc)
+            {
+                parsed = parse_mouse_report_desc(&rdesc[..got]);
+            }
+        }
+        let layout = match parsed {
+            Some(l) => {
+                // Report protocol: the reports follow the report descriptor.
+                if iface.subclass == 1 {
+                    let setup_proto = [0x21, 0x0b, 0x01, 0x00, iface.number, 0x00, 0x00, 0x00];
+                    let _ = self.control_xfer(dev.addr, dev.low_speed, dev.mps, &setup_proto, false, &mut []);
+                }
+                l
+            }
+            None => {
+                if iface.protocol != 2 { return; }
+                // Boot protocol: uniform 3/4 byte reports.
+                if iface.subclass == 1 {
+                    let setup_proto = [0x21, 0x0b, 0x00, 0x00, iface.number, 0x00, 0x00, 0x00];
+                    let _ = self.control_xfer(dev.addr, dev.low_speed, dev.mps, &setup_proto, false, &mut []);
+                }
+                MouseLayout::boot()
+            }
+        };
+        // Report only on state change.
+        let setup_idle = [0x21, 0x0a, 0x00, 0x00, iface.number, 0x00, 0x00, 0x00];
+        let _ = self.control_xfer(dev.addr, dev.low_speed, dev.mps, &setup_idle, false, &mut []);
+
+        let key = hid::hid_key(hid::HID_TRANSPORT_UHCI, dev.addr, iface.ep);
+        let name = format!("UHCI HID Mouse");
+        let phys = format!("usb-uhci-{}/input{}", dev.addr, iface.number);
+        if hid::mouse_device(key, name, phys, dev.vendor, dev.product, layout).is_none() { return; }
+        if self.schedule_interrupt(dev, iface, key).is_none() {
+            crate::println!("usb-uhci: dev {}: cannot schedule interrupt endpoint", dev.addr);
+            return;
+        }
+        crate::println!(
+            "usb-uhci: hid mouse dev={} ep={} maxpkt={} ls={}",
+            dev.addr, iface.ep, iface.max_pkt, dev.low_speed as u8
+        );
+    }
+
+    /// Schedules the interrupt IN endpoint of a device in the frame schedule.
+    fn schedule_interrupt(&self, dev: &Device, iface: &HidInterface, key: u32) -> Option<()> {
+        let mut qhs = self.qh_pool.lock();
+        let mut pool = self.int_pool.lock();
+        let (qh, _) = qhs.alloc(8, 16)?;
+        let (td, _) = pool.alloc(16, 16)?;
+        let max_pkt = (iface.max_pkt as usize).clamp(1, 64);
+        let (buf_pa, buf_va) = pool.alloc(max_pkt, 8)?;
+
+        let ls = if dev.low_speed { TD_LS } else { 0 };
+        td_write(
+            td,
+            PTR_TERM,
+            TD_C_ERR | TD_ACTIVE | ls,
+            token(max_pkt, false, iface.ep, dev.addr, PID_IN),
+            buf_pa,
+        );
+        qh_set_element(qh, td);
+        // Insert the pipe into the schedule chain right after the root QH.
+        let next = qh_link(self.root_qh);
+        qh_set_link(qh, next);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        qh_set_link(self.root_qh, qh | PTR_QH);
+
+        self.pipes.lock().push(IntrPipe {
+            key,
+            qh,
+            td,
+            buf_pa,
+            buf_va,
+            max_pkt,
+            addr: dev.addr,
+            ep: iface.ep,
+            low_speed: dev.low_speed,
+            toggle: false,
+        });
+        Some(())
+    }
+
+    /// Collects the reports of the scheduled interrupt endpoints.
+    fn poll_pipes(&self) {
+        let mut pipes = self.pipes.lock();
+        for p in pipes.iter_mut() {
+            let st = td_status(p.td);
+            if st & TD_ACTIVE != 0 {
+                // Still in flight (or NAK): keep the queue head on the TD.
+                if qh_element(p.qh) != p.td {
+                    qh_set_element(p.qh, p.td);
+                }
+                continue;
+            }
+            if st & TD_ERROR != 0 {
+                // Stall or timeout: drop the data and try again.
+                rearm(p);
+                continue;
+            }
+            let len = actlen(st);
+            if len > 0 {
+                let data = unsafe {
+                    core::slice::from_raw_parts(p.buf_va as *const u8, len.min(p.max_pkt))
+                };
+                hid::feed_report(p.key, data);
+            }
+            // The toggle only advances on a successful transfer.
+            p.toggle = !p.toggle;
+            rearm(p);
+        }
+    }
+
     /// Runs a control transfer on endpoint 0.
     ///
     /// `mps` is the endpoint 0 max packet size (8 for low-speed devices).
@@ -463,7 +748,9 @@ impl Uhci {
             "usb-uhci: dev {} vid={:04x} pid={:04x} cfg=1 ls={}",
             addr, vendor, product, low_speed as u8
         );
-        Some(Device { addr, low_speed, mps, vendor, product, config })
+        let dev = Device { addr, low_speed, mps, vendor, product, config };
+        self.attach_hid(&dev);
+        Some(dev)
     }
 }
 
@@ -536,6 +823,7 @@ fn init_controller(dev: &Dev, io: u16) -> Option<Uhci> {
     let (root_qh, _) = qh_pool.alloc(8, 16)?;
     let (ctrl_qh, _) = qh_pool.alloc(8, 16)?;
     let ctrl_pool = Pool::new()?;
+    let int_pool = Pool::new()?;
     qh_set_link(root_qh, ctrl_qh | PTR_QH);
     qh_set_element(root_qh, PTR_TERM);
     qh_set_link(ctrl_qh, PTR_TERM);
@@ -569,9 +857,25 @@ fn init_controller(dev: &Dev, io: u16) -> Option<Uhci> {
         ctrl_qh,
         ctrl_pool: SpinLock::new(ctrl_pool),
         qh_pool: SpinLock::new(qh_pool),
+        int_pool: SpinLock::new(int_pool),
+        pipes: SpinLock::new(Vec::new()),
         next_addr: core::sync::atomic::AtomicU8::new(1),
         devices: SpinLock::new(Vec::new()),
     })
+}
+
+/// Scans the scheduled interrupt endpoints of every controller.
+fn poll_loop() {
+    loop {
+        let deadline = crate::time::now() + POLL_NS;
+        {
+            let ctrls = CONTROLLERS.lock();
+            for ctrl in ctrls.iter() {
+                ctrl.poll_pipes();
+            }
+        }
+        let _ = crate::task::wait::wait_until(&[], Some(deadline), || -> Option<()> { None });
+    }
 }
 
 /// Detects, initializes and starts every UHCI controller on the bus.
@@ -600,5 +904,8 @@ pub fn init() {
             }
             None => crate::println!("usb-uhci: ctl {}: init failed", dev.name()),
         }
+    }
+    if !CONTROLLERS.lock().is_empty() {
+        crate::task::kthread::spawn("uhci-poll", poll_loop);
     }
 }

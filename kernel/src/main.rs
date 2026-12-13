@@ -168,7 +168,6 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     nvme::init();
     arch::ps2::init();
     usb::init();
-    usb::uhci::init();
     inet::init(bi.cmdline);
     sound::init();
     if bi.cmdline.split(' ').any(|a| a == "strace") { syscall::STRACE.store(true, core::sync::atomic::Ordering::Relaxed); }
@@ -225,6 +224,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     task::kthread::init();
     console::start_tx_kthread();
     usb::start_async_probe();
+    usb::uhci::init();
 
     let init_path: &[u8] = if let Some(p) = bi.cmdline.split(' ').find_map(|a| a.strip_prefix("init=")) {
         p.as_bytes()

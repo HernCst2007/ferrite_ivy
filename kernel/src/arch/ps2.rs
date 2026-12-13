@@ -305,8 +305,10 @@ pub fn init() {
     }
     drain();
 
-    crate::println!("ps2: i8042 ctrl={} kbd={} aux={} cfg={:02x} mouse={}",
-        opt_hex(ctrl), opt_hex(kbd), opt_hex(aux), cfg, opt_hex(id));
+    // The status byte tells a dead i8042 (0xff = floating bus) from a live one.
+    let status = unsafe { inb(STATUS) };
+    crate::println!("ps2: i8042 ctrl={} kbd={} aux={} cfg={:02x} mouse={} status={:02x}",
+        opt_hex(ctrl), opt_hex(kbd), opt_hex(aux), cfg, opt_hex(id), status);
 
     crate::irq::route(1);
     crate::irq::route(12);
