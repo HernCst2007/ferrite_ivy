@@ -36,10 +36,13 @@ compositor grafico/cursor desenhado na tela.
    teclado/mouse PS/2 fisico funciona; nesse caso o caminho seguinte e' EHCI
    (registrado como trabalho futuro).
 
-2. **Teclado** converte scancode set 1 (o i8042 ja traduz) em:
+2. **Teclado** converte scancode set 1 (traducao ligada explicitamente pelo
+   driver, config bit 6 do i8042) em:
    - ASCII/controle -> `tty::console_feed_bytes()` (digitar aparece na hora, com
      ECHO do kernel, na tela e no serial);
-   - eventos `KEY_*` -> `input::register()` (`/dev/input/eventN`), como no Linux.
+   - (fora do escopo desta entrega) eventos `KEY_*` -> `input::register()`: o
+     aceite e' o eco no console TTY, nao um `/dev/input/eventN` de teclado; o
+     mouse continua evdev-only. Teclado evdev fica como trabalho futuro.
 
 3. **Mouse** gera apenas evdev (`REL_X`, `REL_Y`, `BTN_LEFT/RIGHT/MIDDLE`); nada
    de cursor desenhado. O `/init` le e imprime os eventos.

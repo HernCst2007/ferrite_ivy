@@ -92,7 +92,8 @@ unsafe fn idle_exit() -> ! {
 }
 
 unsafe fn open_event(i: u8) -> i32 {
-    let mut path = *b"/dev/input/event0";
+    // NUL-terminated: open(2) scans the path until the terminator.
+    let mut path = *b"/dev/input/event0\0";
     unsafe { *path.as_mut_ptr().add(16) = b'0' + i };
     unsafe { syscall3(SYS_OPEN, path.as_ptr() as u64, 0, 0) as i32 }
 }
@@ -226,11 +227,11 @@ pub extern "C" fn init_main() -> ! {
             if syscall3(SYS_POLL, fds.as_mut_ptr() as u64, nfds, IDLE_MS as u64) <= 0 {
                 idle_exit();
             }
-            if mouse.is_some() && unsafe { (*fds.as_ptr().add(1)).revents } & POLLIN != 0 {
-                unsafe { read_mouse(mouse.unwrap(), &mut btn) };
+            if mouse.is_some() && (*fds.as_ptr().add(1)).revents & POLLIN != 0 {
+                read_mouse(mouse.unwrap(), &mut btn);
                 continue;
             }
-            if unsafe { (*fds.as_ptr()).revents } & POLLIN == 0 { continue }
+            if (*fds.as_ptr()).revents & POLLIN == 0 { continue }
             let n = syscall3(SYS_READ, 0, buf.as_mut_ptr() as u64, buf.len() as u64);
             if n <= 0 { idle_exit(); }
             let line = core::slice::from_raw_parts(buf.as_ptr(), n as usize);
@@ -249,33 +250,42 @@ fn panic(_: &PanicInfo) -> ! {
 
 // The static link has no libc; rustc may still emit calls to these.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn memcpy(d: *mut u8, s: *const u8, n: usize) -> *mut u8 {
+pub unsafe extern "C" fn memcpy(d: *mut core::ffi::c_void, s: *const core::ffi::c_void, n: usize) -> *mut core::ffi::c_void {
+    let d = d as *mut u8;
+    let s = s as *const u8;
     let mut i = 0;
     while i < n { unsafe { *d.add(i) = *s.add(i) }; i += 1; }
-    d
+    d as *mut core::ffi::c_void
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn memmove(d: *mut u8, s: *const u8, n: usize) -> *mut u8 {
+pub unsafe extern "C" fn memmove(d: *mut core::ffi::c_void, s: *const core::ffi::c_void, n: usize) -> *mut core::ffi::c_void {
+    let d = d as *mut u8;
+    let s = s as *const u8;
+    // Overlapping copies must run away from the overlap: backwards when the
+    // destination is below the source, forwards otherwise.
     if (d as usize) < (s as usize) {
-        let mut i = 0;
-        while i < n { unsafe { *d.add(i) = *s.add(i) }; i += 1; }
-    } else {
         let mut i = n;
         while i > 0 { i -= 1; unsafe { *d.add(i) = *s.add(i) }; }
+    } else {
+        let mut i = 0;
+        while i < n { unsafe { *d.add(i) = *s.add(i) }; i += 1; }
     }
-    d
+    d as *mut core::ffi::c_void
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn memset(d: *mut u8, v: i32, n: usize) -> *mut u8 {
+pub unsafe extern "C" fn memset(d: *mut core::ffi::c_void, v: i32, n: usize) -> *mut core::ffi::c_void {
+    let d = d as *mut u8;
     let mut i = 0;
     while i < n { unsafe { *d.add(i) = v as u8 }; i += 1; }
-    d
+    d as *mut core::ffi::c_void
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+pub unsafe extern "C" fn memcmp(a: *const core::ffi::c_void, b: *const core::ffi::c_void, n: usize) -> i32 {
+    let a = a as *const u8;
+    let b = b as *const u8;
     let mut i = 0;
     while i < n {
         let (x, y) = unsafe { (*a.add(i), *b.add(i)) };

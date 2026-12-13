@@ -57,6 +57,7 @@ $Fat[0] = 0xFFF8
 $Fat[1] = 0xFFFF
 $NextCluster = 2
 $Dirs = @{}
+$DirCluster = @{}
 
 function Cluster-Offset([int]$c) { return ($DATA_START + ($c - 2) * $SPC) * $BPS }
 
@@ -150,16 +151,25 @@ function Add-File([string]$dir, [string]$short11, [byte[]]$data, [string]$longNa
     Add-Entry $dir (Entry-83 $short11 0x20 $first $data.Length)
 }
 
-# Writes a directory's clusters and returns its first cluster. "." and ".."
-# go in first, so they are inserted after the deferred child entries.
-function Flush-Dir([string]$path, [int]$selfClusterExpected = 0) {
-    $list = $script:Dirs[$path]
-    $n = [int][math]::Ceiling((($list.Count + 2) * 32) / $CLUSTER_BYTES)
+# Reserves the cluster chain of a directory and returns its first cluster.
+# Reservations run top-down so a child can point at its parent's cluster.
+function Reserve-Dir([string]$path) {
+    $n = [int][math]::Ceiling((($script:Dirs[$path].Count + 2) * 32) / $CLUSTER_BYTES)
     if ($n -lt 1) { $n = 1 }
     $first = Alloc-Clusters $n
+    $script:DirCluster[$path] = $first
+    return $first
+}
+
+# Writes a directory's entries into the clusters reserved for it. "." points
+# at the directory itself and ".." at its parent (0 for the root).
+function Write-Dir([string]$path, [int]$parentCluster) {
+    $list = $script:Dirs[$path]
+    $first = $script:DirCluster[$path]
+    $n = [int][math]::Ceiling((($list.Count + 2) * 32) / $CLUSTER_BYTES)
+    if ($n -lt 1) { $n = 1 }
     $buf = New-Object byte[] ($n * $CLUSTER_BYTES)
     $dot = Entry-83 ".          " 0x10 $first 0
-    $parentCluster = if ($selfClusterExpected -ne 0) { $selfClusterExpected } else { $first }
     $dotdot = Entry-83 "..         " 0x10 $parentCluster 0
     [Array]::Copy($dot, 0, $buf, 0, 32)
     [Array]::Copy($dotdot, 0, $buf, 32, 32)
@@ -167,7 +177,11 @@ function Flush-Dir([string]$path, [int]$selfClusterExpected = 0) {
         [Array]::Copy($list[$i], 0, $buf, ($i + 2) * 32, 32)
     }
     Put-Clusters $first $buf
-    return $first
+}
+
+# Patches the cluster field of an already created directory entry.
+function Set-Cluster([byte[]]$entry, [int]$cluster) {
+    [Array]::Copy([BitConverter]::GetBytes([uint16]$cluster), 0, $entry, 26, 2)
 }
 
 # ---- assemble the volume ----------------------------------------------------
@@ -187,19 +201,32 @@ Add-File "EFI/ferrite" "INITRA~1CPI" $InitrdBytes "initramfs.cpio"
 Add-File "EFI/ferrite" "CMDLINE TXT" $CmdlineBytes
 Add-File "EFI/BOOT" "BOOTX64 EFI" $LoaderBytes
 
-$bootCluster = Flush-Dir "EFI/BOOT"
-Add-Entry "EFI" (Entry-83 "BOOT       " 0x10 $bootCluster 0)
-$ferriteCluster = Flush-Dir "EFI/ferrite"
-Add-Entry "EFI" (Entry-83 "FERRITE    " 0x10 $ferriteCluster 0)
-$efiCluster = Flush-Dir "EFI"
-Add-Entry "/" (Entry-83 "EFI        " 0x10 $efiCluster 0)
+# Subdirectory entries are created now; their cluster is patched below.
+$bootEntry = Entry-83 "BOOT       " 0x10 0 0
+Add-Entry "EFI" $bootEntry
+$ferriteEntry = Entry-83 "FERRITE    " 0x10 0 0
+Add-Entry "EFI" $ferriteEntry
+$efiEntry = Entry-83 "EFI        " 0x10 0 0
+Add-Entry "/" $efiEntry
+
+# Reserve top-down (parent before children), then write bottom-up.
+$efiCluster = Reserve-Dir "EFI"
+Set-Cluster $bootEntry (Reserve-Dir "EFI/BOOT")
+Set-Cluster $ferriteEntry (Reserve-Dir "EFI/ferrite")
+Set-Cluster $efiEntry $efiCluster
+Write-Dir "EFI/BOOT" $efiCluster
+Write-Dir "EFI/ferrite" $efiCluster
+Write-Dir "EFI" 0
 
 # Root directory region: fixed sectors [65, 97).
 $rootEntries = $script:Dirs["/"]
-if ($rootEntries.Count -gt $ROOT_ENTRIES) { throw "root directory overflow" }
+if (($rootEntries.Count + 2) -gt $ROOT_ENTRIES) { throw "root directory overflow" }
 $rootOff = ($RESERVED + $FATS * $FAT_SECTORS) * $BPS
+# The root lives in the fixed region, so "." and ".." both use cluster 0.
+[Array]::Copy((Entry-83 ".          " 0x10 0 0), 0, $Img, $rootOff, 32)
+[Array]::Copy((Entry-83 "..         " 0x10 0 0), 0, $Img, $rootOff + 32, 32)
 for ($i = 0; $i -lt $rootEntries.Count; $i++) {
-    [Array]::Copy($rootEntries[$i], 0, $Img, $rootOff + $i * 32, 32)
+    [Array]::Copy($rootEntries[$i], 0, $Img, $rootOff + ($i + 2) * 32, 32)
 }
 
 # Boot sector.

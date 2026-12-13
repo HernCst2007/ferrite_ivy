@@ -63,6 +63,12 @@ fn read_data() -> Option<u8> {
     if wait_read() { Some(unsafe { inb(DATA) }) } else { None }
 }
 
+/// Sends a command to the AUX port and waits for its 0xFA acknowledgement.
+fn mouse_expect_ack(c: u8) -> bool {
+    if !mouse_cmd(c) { return false }
+    read_data() == Some(0xFA)
+}
+
 fn drain() {
     for _ in 0..16 {
         if unsafe { inb(STATUS) } & 0x01 == 0 { return }
@@ -168,6 +174,7 @@ pub fn mouse_irq() { drain_irq() }
 /// Decodes one PS/2 mouse byte. The first byte of a packet has bit 3 set, which
 /// is how a desynchronized stream gets dropped until the next real packet.
 fn mouse_byte(b: u8) {
+    if b == 0xFA { return } // stray acknowledgement, not a packet byte
     let i = PKT_IDX.load(Ordering::Relaxed);
     if i == 0 && b & 0x08 == 0 { return }
     PKT[i].store(b, Ordering::Relaxed);
@@ -180,9 +187,13 @@ fn mouse_byte(b: u8) {
     let p1 = PKT[1].load(Ordering::Relaxed);
     let p2 = PKT[2].load(Ordering::Relaxed);
     if p0 & 0xC0 != 0 { return } // X/Y overflow: drop the packet
-    let mut dx = p1 as i32 - (((p0 & 0x10) as i32) << 4);
-    let mut dy = p2 as i32 - (((p0 & 0x20) as i32) << 4);
-    dy = -dy; // PS/2 Y grows upwards, Linux REL_Y grows downwards.
+    // Same decode as Linux (drivers/input/mouse/psmouse-base.c): the sign bits
+    // of byte 0 extend the displacement to 9 bits (X sign << 4, Y sign << 3,
+    // both landing on bit 8), and a zero displacement means zero - that is how
+    // the mouse signals a wrap.
+    let dx = if p1 != 0 { p1 as i32 - (((p0 & 0x10) as i32) << 4) } else { 0 };
+    let dy = if p2 != 0 { p2 as i32 - (((p0 & 0x20) as i32) << 3) } else { 0 };
+    let dy = -dy; // PS/2 Y grows upwards, Linux REL_Y grows downwards.
     let cur = p0 & 0x07;
     let prev = BTN.swap(cur, Ordering::Relaxed);
     let Some(dev) = MOUSE.try_get() else { return };
@@ -217,16 +228,21 @@ pub fn init() {
         crate::println!("ps2: controller sem resposta; seguindo sem teclado");
         return;
     };
-    // IRQ1 (keyboard) + IRQ12 (mouse) unmasked, keep translation on (set 1).
-    if !cmd_data(0x60, cfg | 0x01 | 0x02) {
+    // IRQ1 (keyboard) + IRQ12 (mouse) unmasked, plus translation (config bit 6)
+    // so the controller converts its set-2 codes into the set-1 tables below.
+    if !cmd_data(0x60, cfg | 0x01 | 0x02 | 0x40) {
         crate::println!("ps2: controller sem resposta; seguindo sem teclado");
         return;
     }
     cmd(0xAE);
     cmd(0xA8);
     // Keyboard command goes straight to 0x60 (only 0x60 written to 0x64 means
-    // "next byte is the controller config byte").
-    if wait_write() { unsafe { outb(DATA, 0xF4) }; } // enable scanning, ACK 0xFA
+    // "next byte is the controller config byte"). The keyboard answers 0xFA
+    // (ACK), read here so it cannot be mistaken for a scancode.
+    if wait_write() {
+        unsafe { outb(DATA, 0xF4) }; // enable scanning
+        let _ = read_data();
+    }
 
     let mut dev = input::new_device(
         "PS/2 Generic Mouse".into(),
@@ -240,8 +256,12 @@ pub fn init() {
     dev.rel_bits |= (1u64 << input::REL_X) | (1u64 << input::REL_Y);
     MOUSE.set(input::register(dev));
 
-    mouse_cmd(0xF6); // defaults
-    mouse_cmd(0xF4); // enable data reporting
+    // The mouse acknowledges each command with 0xFA. That byte has bit 3 set,
+    // so an unconsumed ACK would be decoded as the first byte of a movement
+    // packet and shift every following packet by one byte.
+    if !mouse_expect_ack(0xF6) || !mouse_expect_ack(0xF4) {
+        crate::println!("ps2: mouse nao respondeu; sem mouse");
+    }
     drain();
     crate::irq::route(1);
     crate::irq::route(12);
