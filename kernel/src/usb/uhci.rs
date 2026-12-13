@@ -8,7 +8,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use crate::arch::cpu::{inw, outb, outl, outw};
-use crate::mm::{frame, p2v};
+use crate::mm::{frame, p2v, PAGE_SIZE};
 use crate::pci::Dev;
 use crate::sync::SpinLock;
 
@@ -35,7 +35,7 @@ const PORTSC_LSDA: u16 = 0x0100;
 const PORTSC_PR: u16 = 0x0200;
 
 /// USBSTS bit: host controller halted.
-const USBSTS_HCH: u16 = 0x0020;
+const USBSTS_HCH: u16 = 0x0004;
 
 /// Frame list entries (one 1 ms frame each).
 const FRAMES: usize = 1024;
@@ -43,10 +43,98 @@ const FRAMES: usize = 1024;
 /// Schedule pointer bits.
 const PTR_TERM: u32 = 1;
 const PTR_QH: u32 = 2;
+const PTR_DEPTH: u32 = 4;
+
+// TD status bits.
+const TD_ACTIVE: u32 = 1 << 23;
+const TD_NAK: u32 = 1 << 19;
+const TD_LS: u32 = 1 << 26;
+/// Any transfer error (NAK is not an error, it only means "retry later").
+const TD_ERROR: u32 = (1 << 22) | (1 << 21) | (1 << 20) | (1 << 18) | (1 << 17);
+/// Error counter limit (retries) of a transfer descriptor.
+const TD_C_ERR: u32 = 3 << 27;
+/// Actual length field: transferred bytes minus one (0x7ff means zero bytes).
+const TD_ACTLEN: u32 = 0x7ff;
+
+// Token bits.
+const TOK_TOGGLE: u32 = 1 << 19;
+
+// USB packet IDs.
+const PID_SETUP: u8 = 0x2d;
+const PID_IN: u8 = 0x69;
+const PID_OUT: u8 = 0xe1;
 
 /// UHCI descriptors and DMA buffers are addressed with 32-bit pointers, so
 /// they must live below the 4 GiB line.
 const DMA_MAX_PFN: usize = 1024 * 1024;
+
+/// Maximum number of data TDs in one control transfer (8 byte low-speed packets).
+const MAX_CTRL_DATA_TDS: usize = 64;
+
+/// Control transfer timeout in nanoseconds.
+const CTRL_TIMEOUT_NS: u64 = 500_000_000;
+
+/// A UHCI transfer descriptor (16 bytes, 16-byte aligned).
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct Td {
+    link: u32,
+    status: u32,
+    token: u32,
+    buffer: u32,
+}
+
+/// A UHCI queue head (8 bytes).
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct Qh {
+    link: u32,
+    element: u32,
+}
+
+/// A bump allocator over one DMA page.
+struct Pool {
+    /// Page frame number of the backing page.
+    pfn: usize,
+    /// Physical address of the backing page.
+    pa: u64,
+    /// Bytes already handed out.
+    used: usize,
+}
+
+impl Pool {
+    fn new() -> Option<Pool> {
+        let pfn = frame::alloc_pages_in_range(0, 0, DMA_MAX_PFN)?;
+        crate::mm::with_page_bytes_mut(pfn, |p| p.fill(0));
+        Some(Pool { pfn, pa: (pfn as u64) << 12, used: 0 })
+    }
+
+    /// Reserves `size` bytes at `align`-byte alignment; returns (physical, virtual).
+    fn alloc(&mut self, size: usize, align: usize) -> Option<(u32, u64)> {
+        let off = (self.used + align - 1) & !(align - 1);
+        if off + size > PAGE_SIZE { return None; }
+        self.used = off + size;
+        let pa = self.pa + off as u64;
+        Some((pa as u32, p2v(pa)))
+    }
+
+    /// Rewinds the bump pointer. Only safe while nothing from the pool is live.
+    fn reset(&mut self) { self.used = 0; }
+}
+
+/// A USB device enumerated on a UHCI root hub port.
+pub struct Device {
+    /// USB address assigned to the device.
+    pub addr: u8,
+    /// True for low-speed devices (1.5 Mbit/s, 8 byte packets).
+    pub low_speed: bool,
+    /// Endpoint 0 max packet size.
+    pub mps: u8,
+    pub vendor: u16,
+    pub product: u16,
+    /// Raw configuration descriptor.
+    pub config: Vec<u8>,
+}
 
 /// A UHCI 1.0/1.1 controller.
 pub struct Uhci {
@@ -56,12 +144,342 @@ pub struct Uhci {
     pub fl_pa: u64,
     /// Root hub port count.
     pub ports: usize,
+    /// Root queue head: every frame list entry points to it.
+    root_qh: u32,
+    /// Control queue head (element = control TD chain while a transfer runs).
+    ctrl_qh: u32,
+    /// Pool of control transfer TDs and data buffers.
+    ctrl_pool: SpinLock<Pool>,
+    /// Pool of queue heads.
+    qh_pool: SpinLock<Pool>,
+    /// Next USB address to hand out.
+    next_addr: core::sync::atomic::AtomicU8,
+    /// Devices found on the root hub.
+    devices: SpinLock<Vec<Device>>,
 }
 
 static CONTROLLERS: SpinLock<Vec<Arc<Uhci>>> = SpinLock::new(Vec::new());
 
 /// Controllers found by [`init`].
 pub fn controllers() -> Vec<Arc<Uhci>> { CONTROLLERS.lock().clone() }
+
+// ===== Descriptor accessors =====
+
+fn td_write(pa: u32, link: u32, status: u32, token: u32, buffer: u32) {
+    let td = p2v(pa as u64) as *mut Td;
+    unsafe {
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*td).link), link);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*td).token), token);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*td).buffer), buffer);
+        // The active bit goes last: the controller may fetch the TD as soon as
+        // it is linked.
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*td).status), status);
+    }
+}
+
+fn td_status(pa: u32) -> u32 {
+    let td = p2v(pa as u64) as *const Td;
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*td).status)) }
+}
+
+fn qh_set_link(pa: u32, v: u32) {
+    let qh = p2v(pa as u64) as *mut Qh;
+    unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!((*qh).link), v) }
+}
+
+fn qh_set_element(pa: u32, v: u32) {
+    let qh = p2v(pa as u64) as *mut Qh;
+    unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!((*qh).element), v) }
+}
+
+/// Encodes a token: packet size, toggle, endpoint, device address and PID.
+fn token(len: usize, toggle: bool, ep: u8, addr: u8, pid: u8) -> u32 {
+    // The length field holds the packet size minus one (0x7ff = zero length).
+    let size = if len == 0 { 0x7ff } else { (len - 1) & 0x7ff };
+    ((size as u32) << 21)
+        | (if toggle { TOK_TOGGLE } else { 0 })
+        | (((ep as u32) & 0xf) << 15)
+        | (((addr as u32) & 0x7f) << 8)
+        | (pid as u32)
+}
+
+/// Bytes actually transferred by a completed TD.
+fn actlen(status: u32) -> usize {
+    let v = status & TD_ACTLEN;
+    if v == TD_ACTLEN { 0 } else { v as usize + 1 }
+}
+
+fn delay_ms(ms: u64) {
+    let end = crate::time::now() + ms * 1_000_000;
+    while crate::time::now() < end { core::hint::spin_loop(); }
+}
+
+impl Uhci {
+    /// Runs a control transfer on endpoint 0.
+    ///
+    /// `mps` is the endpoint 0 max packet size (8 for low-speed devices).
+    /// Returns the number of bytes moved in the data stage.
+    pub fn control_xfer(
+        &self,
+        addr: u8,
+        low_speed: bool,
+        mps: u8,
+        setup: &[u8; 8],
+        data_in: bool,
+        data: &mut [u8],
+    ) -> Option<usize> {
+        self.control_xfer_ex(addr, low_speed, mps, setup, data_in, data, false)
+    }
+
+    /// Control transfer; `quiet` suppresses the failure log. It is used for
+    /// the SET_ADDRESS status stage, which QEMU rejects because it applies the
+    /// new address already at SETUP time.
+    fn control_xfer_ex(
+        &self,
+        addr: u8,
+        low_speed: bool,
+        mps: u8,
+        setup: &[u8; 8],
+        data_in: bool,
+        data: &mut [u8],
+        quiet: bool,
+    ) -> Option<usize> {
+        let mut pool = self.ctrl_pool.lock();
+        pool.reset();
+
+        let mps = (mps as usize).clamp(1, 64);
+        let ls = if low_speed { TD_LS } else { 0 };
+
+        // Buffers.
+        let (setup_buf_pa, setup_buf_va) = pool.alloc(8, 8)?;
+        unsafe { core::ptr::copy_nonoverlapping(setup.as_ptr(), setup_buf_va as *mut u8, 8) };
+        let (data_buf_pa, data_buf_va) = if data.is_empty() {
+            (0, 0)
+        } else {
+            pool.alloc(data.len(), 8)?
+        };
+        if !data.is_empty() && !data_in {
+            unsafe {
+                core::ptr::copy_nonoverlapping(data.as_ptr(), data_buf_va as *mut u8, data.len())
+            };
+        }
+
+        // Transfer descriptors: setup, one per data packet, status.
+        let n_data = if data.is_empty() { 0 } else { (data.len() + mps - 1) / mps };
+        if n_data > MAX_CTRL_DATA_TDS { return None; }
+        let (setup_td, _) = pool.alloc(16, 16)?;
+        let mut data_td = [0u32; MAX_CTRL_DATA_TDS];
+        for slot in data_td.iter_mut().take(n_data) {
+            let (pa, _) = pool.alloc(16, 16)?;
+            *slot = pa;
+        }
+        let (status_td, _) = pool.alloc(16, 16)?;
+
+        // SETUP stage: DATA0, 8 bytes, to endpoint 0.
+        td_write(
+            setup_td,
+            0,
+            TD_C_ERR | TD_ACTIVE | ls,
+            token(8, false, 0, addr, PID_SETUP),
+            setup_buf_pa,
+        );
+
+        // DATA stage: packets of at most `mps` bytes; the toggle starts at
+        // DATA1 and alternates per packet.
+        let mut toggle = true;
+        let mut off = 0usize;
+        for i in 0..n_data {
+            let chunk = core::cmp::min(mps, data.len() - off);
+            let next = if i + 1 < n_data { data_td[i + 1] } else { status_td };
+            td_write(
+                data_td[i],
+                next | PTR_DEPTH,
+                TD_C_ERR | TD_ACTIVE | ls,
+                token(chunk, toggle, 0, addr, if data_in { PID_IN } else { PID_OUT }),
+                data_buf_pa + off as u32,
+            );
+            toggle = !toggle;
+            off += chunk;
+        }
+
+        // STATUS stage: zero length, DATA1, opposite direction.
+        let status_pid = if data_in && n_data > 0 { PID_OUT } else { PID_IN };
+        td_write(
+            status_td,
+            PTR_TERM,
+            TD_C_ERR | TD_ACTIVE | ls,
+            token(0, true, 0, addr, status_pid),
+            0,
+        );
+
+        // Link the chain and publish it.
+        td_link(setup_td, (if n_data > 0 { data_td[0] } else { status_td }) | PTR_DEPTH);
+        qh_set_element(self.ctrl_qh, setup_td);
+
+        // Wait for the status stage to complete.
+        let deadline = crate::time::now() + CTRL_TIMEOUT_NS;
+        let mut failure = 0u32;
+        let result: Option<u32> = loop {
+            if let Some(err) = td_error(setup_td) {
+                failure = err;
+                break None;
+            }
+            let mut data_error = 0u32;
+            for i in 0..n_data {
+                if let Some(err) = td_error(data_td[i]) {
+                    data_error = err;
+                    break;
+                }
+            }
+            if data_error != 0 {
+                failure = data_error;
+                break None;
+            }
+            let st = td_status(status_td);
+            if st & TD_ACTIVE == 0 {
+                break Some(st);
+            }
+            if crate::time::now() >= deadline {
+                failure = 0xffff_ffff;
+                break None;
+            }
+            core::hint::spin_loop();
+        };
+
+        // The control QH is idle again.
+        qh_set_element(self.ctrl_qh, PTR_TERM);
+
+        let status = match result {
+            Some(st) => st,
+            None => {
+                if !quiet {
+                    crate::println!(
+                        "usb-uhci: xfer addr={} failed status={:#x}",
+                        addr, failure
+                    );
+                }
+                return None;
+            }
+        };
+        if status & TD_ERROR != 0 { return None; }
+
+        // How many bytes did the data stage move?
+        let mut moved = 0usize;
+        off = 0;
+        for i in 0..n_data {
+            let chunk = core::cmp::min(mps, data.len() - off);
+            let st = td_status(data_td[i]);
+            let len = actlen(st);
+            moved += len;
+            off += chunk;
+            if len < chunk {
+                break; // short packet
+            }
+        }
+        if data_in && moved > 0 {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    data_buf_va as *const u8,
+                    data.as_mut_ptr(),
+                    moved.min(data.len()),
+                )
+            };
+        }
+        Some(moved)
+    }
+
+    /// Resets the device on `port` and enumerates it.
+    fn enumerate_port(&self, port: usize) -> Option<Device> {
+        let portsc = self.io + USBPORTSC1 + (port as u16) * 2;
+        let status = unsafe { inw(portsc) };
+        if status & PORTSC_CCS == 0 { return None; }
+
+        // Port reset: PR=1, wait, PR=0, wait, then enable the port.
+        unsafe { outw(portsc, PORTSC_PR) };
+        delay_ms(50);
+        unsafe { outw(portsc, 0) };
+        delay_ms(10);
+        let status = unsafe { inw(portsc) };
+        if status & PORTSC_CCS == 0 {
+            crate::println!("usb-uhci: port {} disconnected during reset", port);
+            return None;
+        }
+        let low_speed = status & PORTSC_LSDA != 0;
+        unsafe { outw(portsc, PORTSC_PE) };
+
+        let mps: u8 = if low_speed { 8 } else { 64 };
+
+        // Device descriptor (read at address 0).
+        let mut desc = [0u8; 18];
+        let setup = [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x18, 0x00];
+        if self.control_xfer(0, low_speed, mps, &setup, true, &mut desc).is_none() {
+            crate::println!("usb-uhci: port {}: device descriptor read failed", port);
+            return None;
+        }
+        if desc[1] != 0x01 {
+            crate::println!("usb-uhci: port {}: not a device descriptor", port);
+            return None;
+        }
+        let vendor = u16::from_le_bytes([desc[8], desc[9]]);
+        let product = u16::from_le_bytes([desc[10], desc[11]]);
+
+        // SET_ADDRESS: the status stage goes to the old address (address 0),
+        // which QEMU rejects because it applies the new address at SETUP time.
+        let addr = self.next_addr.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if addr == 0 || addr > 127 {
+            crate::println!("usb-uhci: no free USB address for port {}", port);
+            return None;
+        }
+        let setup = [0x00, 0x05, addr, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let _ = self.control_xfer_ex(0, low_speed, mps, &setup, false, &mut [], true);
+
+        // Configuration descriptor: total length first, then the whole thing.
+        let mut head = [0u8; 9];
+        let setup = [0x80, 0x06, 0x00, 0x02, 0x00, 0x00, 0x09, 0x00];
+        if self.control_xfer(addr, low_speed, mps, &setup, true, &mut head).is_none() {
+            crate::println!("usb-uhci: dev {}: config descriptor read failed", addr);
+            return None;
+        }
+        let total = u16::from_le_bytes([head[2], head[3]]) as usize;
+        if total < 9 || total > 512 {
+            crate::println!("usb-uhci: dev {}: bad config length {}", addr, total);
+            return None;
+        }
+        let mut config = alloc::vec![0u8; total];
+        let setup = [0x80, 0x06, 0x00, 0x02, 0x00, 0x00, total as u8, (total >> 8) as u8];
+        if self.control_xfer(addr, low_speed, mps, &setup, true, &mut config).is_none() {
+            crate::println!("usb-uhci: dev {}: config descriptor read failed", addr);
+            return None;
+        }
+
+        // SET_CONFIGURATION(1).
+        let setup = [0x00, 0x09, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00];
+        if self.control_xfer(addr, low_speed, mps, &setup, false, &mut []).is_none() {
+            crate::println!("usb-uhci: dev {}: SET_CONFIGURATION failed", addr);
+            return None;
+        }
+
+        crate::println!(
+            "usb-uhci: dev {} vid={:04x} pid={:04x} cfg=1 ls={}",
+            addr, vendor, product, low_speed as u8
+        );
+        Some(Device { addr, low_speed, mps, vendor, product, config })
+    }
+}
+
+/// Returns the error bits of a finished TD, if any.
+fn td_error(pa: u32) -> Option<u32> {
+    let st = td_status(pa);
+    if st & TD_ACTIVE != 0 { return None; }
+    if st & TD_ERROR != 0 { return Some(st); }
+    None
+}
+
+/// Sets the link pointer of a TD.
+fn td_link(pa: u32, link: u32) {
+    let td = p2v(pa as u64) as *mut Td;
+    unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!((*td).link), link) }
+}
 
 /// True for PCI class code 0x0c0300 (UHCI 1.0/1.1 USB controller).
 fn is_uhci(dev: &Dev) -> bool {
@@ -95,18 +513,6 @@ fn count_ports(io: u16) -> usize {
     n
 }
 
-/// Allocates a zeroed page usable by the controller's DMA engine.
-fn alloc_dma() -> Option<usize> {
-    let pfn = frame::alloc_pages_in_range(0, 0, DMA_MAX_PFN)?;
-    crate::mm::with_page_bytes_mut(pfn, |p| p.fill(0));
-    Some(pfn)
-}
-
-fn delay_ms(ms: u64) {
-    let end = crate::time::now() + ms * 1_000_000;
-    while crate::time::now() < end { core::hint::spin_loop(); }
-}
-
 /// Resets and starts one controller.
 fn init_controller(dev: &Dev, io: u16) -> Option<Uhci> {
     // USBLEGSUP lives in PCI config space: clear the R/WC bits so the BIOS
@@ -121,11 +527,22 @@ fn init_controller(dev: &Dev, io: u16) -> Option<Uhci> {
     unsafe { outw(io + USBCMD, 0) };
 
     // Frame list: 1024 entries in one 4 KiB page.
-    let fl_pfn = alloc_dma()?;
+    let fl_pfn = frame::alloc_pages_in_range(0, 0, DMA_MAX_PFN)?;
     let fl_pa = (fl_pfn as u64) << 12;
     let fl_va = p2v(fl_pa);
+
+    // Queue heads: the root QH (every frame points to it) and the control QH.
+    let mut qh_pool = Pool::new()?;
+    let (root_qh, _) = qh_pool.alloc(8, 16)?;
+    let (ctrl_qh, _) = qh_pool.alloc(8, 16)?;
+    let ctrl_pool = Pool::new()?;
+    qh_set_link(root_qh, ctrl_qh | PTR_QH);
+    qh_set_element(root_qh, PTR_TERM);
+    qh_set_link(ctrl_qh, PTR_TERM);
+    qh_set_element(ctrl_qh, PTR_TERM);
+
     for i in 0..FRAMES {
-        unsafe { core::ptr::write_volatile((fl_va as *mut u32).add(i), PTR_TERM) };
+        unsafe { core::ptr::write_volatile((fl_va as *mut u32).add(i), root_qh | PTR_QH) };
     }
 
     unsafe { outb(io + USBSOF, 0x40) }; // 1 ms frames
@@ -143,7 +560,18 @@ fn init_controller(dev: &Dev, io: u16) -> Option<Uhci> {
     if unsafe { inw(io + USBSTS) } & USBSTS_HCH != 0 {
         crate::println!("usb-uhci: controller halted after start (io={:#x})", io);
     }
-    Some(Uhci { io, fl_pa, ports })
+    delay_ms(20);
+    Some(Uhci {
+        io,
+        fl_pa,
+        ports,
+        root_qh,
+        ctrl_qh,
+        ctrl_pool: SpinLock::new(ctrl_pool),
+        qh_pool: SpinLock::new(qh_pool),
+        next_addr: core::sync::atomic::AtomicU8::new(1),
+        devices: SpinLock::new(Vec::new()),
+    })
 }
 
 /// Detects, initializes and starts every UHCI controller on the bus.
@@ -162,7 +590,13 @@ pub fn init() {
         match init_controller(dev, io) {
             Some(ctrl) => {
                 crate::println!("usb-uhci: ctl {} io={:#x} ports={}", dev.name(), io, ctrl.ports);
-                CONTROLLERS.lock().push(Arc::new(ctrl));
+                let ctrl = Arc::new(ctrl);
+                for port in 0..ctrl.ports {
+                    if let Some(dev) = ctrl.enumerate_port(port) {
+                        ctrl.devices.lock().push(dev);
+                    }
+                }
+                CONTROLLERS.lock().push(ctrl);
             }
             None => crate::println!("usb-uhci: ctl {}: init failed", dev.name()),
         }
