@@ -48,12 +48,26 @@ Haswell+/RTX-class builds only.
 powershell -File scripts\windows\mkinitramfs.ps1   # build\initramfs.cpio with /init
 powershell -File scripts\windows\boot.ps1 -Cpu IvyBridge -Initrd build\initramfs.cpio -Until "init exited"
 powershell -File scripts\windows\boot.ps1 -Cpu max -Kernel target\x86_64-unknown-none\release\ferrite -Initrd build\initramfs.cpio -Until "init exited"
+# video evidence (fbcon is opt-in, hence -Append):
+powershell -File scripts\windows\boot.ps1 -Cpu IvyBridge -Initrd build\initramfs.cpio -Append "console=ttyS0 fbcon" -Until "USERSPACE" -Shot build\fb.ppm
 ```
 
 Expected serial: `initramfs: 1 entries`, `ferrite-init: hello from Linux ABI`,
 `ferrite: init exited with status 0x0`, `QEMU_EXIT=1`. Without an initramfs the
 kernel prints `init ausente ou nao executavel; desligando` and powers off
-cleanly instead of panicking.
+cleanly instead of panicking. The screendump is a 1280x800 PPM (>3 MB) with
+37 distinct RGB triples (background + the fbcon palette).
+
+Two places where QEMU TCG is less capable than Ivy Bridge silicon, both
+guarded so the same kernel binary works on both:
+
+- `CPUID.1:ECX[24]` (TSC-deadline) is missing under TCG, so `irq.rs` detects
+  it and switches to a calibrated 1 kHz periodic LAPIC timer
+  (`arm_periodic`); real Ivy Bridge keeps the TSC-deadline path.
+- QEMU's `IvyBridge` model does not expose PCID, so `CR4.PCIDE` stays 0 and
+  `switch_to_kernel_mm` must not set CR3 bit 63 (`CR3_NOFLUSH`): it now does
+  so only when `paging::has_pcid()`. Writing CR3[63] with PCIDE=0 is #GP on
+  real hardware and wedged the guest at `mov cr3` on TCG.
 
 ## What each guard protects
 
