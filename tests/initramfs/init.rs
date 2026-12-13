@@ -1,61 +1,166 @@
 #![no_std]
-#![no_main]
 
-// Minimal static /init for the Ivy Bridge bring-up (see
-// docs/superpowers/plans/2026-12-12-ivybridge-port.md, Task 5/6).
-//
-// It deliberately touches the two paths that #UD on x86-64-v1/v2 CPUs:
-//   1. writing to the 2 MiB-aligned block of a fresh 4 MiB anonymous mmap
-//      forces `alloc_huge_at` -> `zero_huge_hybrid` (AVX2 vmovntdq path);
-//   2. `write(2)` forces `uaccess_copy` (stac/clac path).
-// If either guard is missing the kernel dies with #UD before the marker
-// below reaches the serial; with the guards, the marker prints and the
-// kernel powers off with status 0 (QEMU_EXIT=1 via isa-debug-exit).
-use core::arch::global_asm;
+//! Minimal interactive `/init` for the live initramfs.
+//!
+//! Reads the console TTY (fds 0/1/2 are `/dev/console`, set up by
+//! `start_init`) and prints each line back, so a PS/2 or serial keyboard can be
+//! verified end to end. A 30 s idle timeout keeps unattended boots terminating
+//! with status 0.
+//!
+//! The 2 MiB-aligned write after the mmap still exercises the x86-64-v2 guards
+//! documented in `docs/HARDWARE.md` (huge-page zeroing path).
 
-global_asm!(r#"
+use core::arch::asm;
+use core::panic::PanicInfo;
+
+const SYS_READ: u64 = 0;
+const SYS_WRITE: u64 = 1;
+const SYS_POLL: u64 = 7;
+const SYS_MMAP: u64 = 9;
+const SYS_EXIT_GROUP: u64 = 231;
+
+const POLLIN: i16 = 1;
+const IDLE_MS: i64 = 30_000;
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+#[inline(always)]
+unsafe fn syscall3(nr: u64, a: u64, b: u64, c: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!("syscall", inlateout("rax") nr as i64 => ret, in("rdi") a, in("rsi") b,
+             in("rdx") c, lateout("rcx") _, lateout("r11") _, options(nostack))
+    };
+    ret
+}
+
+#[inline(always)]
+unsafe fn syscall6(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!("syscall", inlateout("rax") nr as i64 => ret, in("rdi") a, in("rsi") b,
+             in("rdx") c, in("r10") d, in("r8") e, in("r9") f,
+             lateout("rcx") _, lateout("r11") _, options(nostack))
+    };
+    ret
+}
+
+unsafe fn write_all(fd: i32, bytes: &[u8]) {
+    // Raw pointer walk on purpose: slicing would pull core's panic machinery
+    // (slice_index_fail) into a binary linked with -nostdlib.
+    let mut p = bytes.as_ptr();
+    let mut left = bytes.len();
+    while left > 0 {
+        let n = unsafe { syscall3(SYS_WRITE, fd as u64, p as u64, left as u64) };
+        if n <= 0 { return }
+        p = unsafe { p.add(n as usize) };
+        left -= n as usize;
+    }
+}
+
+unsafe fn exit(code: i32) -> ! {
+    loop { unsafe { syscall3(SYS_EXIT_GROUP, code as u64, 0, 0); } }
+}
+
+unsafe fn idle_exit() -> ! {
+    unsafe {
+        write_all(1, b"\nferrite-init: sem entrada; saindo\n");
+        exit(0)
+    }
+}
+
+/// True for a line that is just "q" (optionally CR/LF terminated).
+fn is_quit(line: &[u8]) -> bool {
+    let mut n = line.len();
+    while n > 0 && (line[n - 1] == b'\n' || line[n - 1] == b'\r') { n -= 1; }
+    n == 1 && line[0] == b'q'
+}
+
+// The kernel's exec path does not guarantee a 16-byte aligned RSP, which Rust
+// prologues assume (SSE spills); align it before any Rust frame is built.
+core::arch::global_asm!(r#"
 .text
 .globl _start
 _start:
-    /* mmap(0, 4 MiB, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) */
-    xor %edi, %edi
-    mov $0x400000, %esi
-    mov $3, %edx
-    mov $0x22, %r10d
-    mov $-1, %r8
-    xor %r9d, %r9d
-    mov $9, %eax
-    syscall
-    test %rax, %rax
-    js 1f
-    /* first byte of the 2 MiB-aligned block inside the mapping */
-    mov %rax, %rcx
-    add $0x1fffff, %rcx
-    and $-0x200000, %rcx
-    movb $1, (%rcx)
-1:
-    /* write(1, msg, len) */
-    mov $1, %edi
-    lea msg(%rip), %rsi
-    mov $msg_len, %edx
-    mov $1, %eax
-    syscall
-    /* nanosleep(2 seconds): keep the screen up long enough for the harness
-       screendump (init otherwise powers off within ~30 ms of USERSPACE). */
-    lea ts(%rip), %rdi
-    xor %esi, %esi
-    mov $35, %eax
-    syscall
-    /* exit_group(0) */
-    xor %edi, %edi
-    mov $231, %eax
-    syscall
-2:  jmp 2b
-.section .rodata
-.align 8
-ts: .quad 2
-    .quad 0
-msg: .ascii "ferrite-init: hello from Linux ABI\n"
-.set msg_len, . - msg
+    and $-16, %rsp
+    call init_main
+1:  jmp 1b
 .section .note.GNU-stack,"",@progbits
 "#, options(att_syntax));
+
+#[unsafe(no_mangle)]
+pub extern "C" fn init_main() -> ! {
+    unsafe {
+        // MAP_PRIVATE | MAP_ANONYMOUS, PROT_READ | PROT_WRITE.
+        let p = syscall6(SYS_MMAP, 0, 0x40_0000, 3, 0x22, u64::MAX, 0);
+        if p > 0 {
+            let q = ((p as usize + 0x1F_FFFF) & !0x1F_FFFF) as *mut u8;
+            core::ptr::write_volatile(q, 1);
+        }
+
+        write_all(1, b"ferrite-init: hello from Linux ABI\n");
+        let mut buf = [0u8; 256];
+        loop {
+            write_all(1, b"ferrite-init> ");
+            let mut pfd = PollFd { fd: 0, events: POLLIN, revents: 0 };
+            if syscall3(SYS_POLL, &mut pfd as *mut PollFd as u64, 1, IDLE_MS as u64) <= 0 {
+                idle_exit();
+            }
+            let n = syscall3(SYS_READ, 0, buf.as_mut_ptr() as u64, buf.len() as u64);
+            if n <= 0 { idle_exit(); }
+            let line = core::slice::from_raw_parts(buf.as_ptr(), n as usize);
+            write_all(1, b"ferrite-init: got: ");
+            write_all(1, line);
+            if line.last() != Some(&b'\n') { write_all(1, b"\n"); }
+            if is_quit(line) { exit(0) }
+        }
+    }
+}
+
+#[panic_handler]
+fn panic(_: &PanicInfo) -> ! {
+    unsafe { exit(1) }
+}
+
+// The static link has no libc; rustc may still emit calls to these.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memcpy(d: *mut u8, s: *const u8, n: usize) -> *mut u8 {
+    let mut i = 0;
+    while i < n { unsafe { *d.add(i) = *s.add(i) }; i += 1; }
+    d
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memmove(d: *mut u8, s: *const u8, n: usize) -> *mut u8 {
+    if (d as usize) < (s as usize) {
+        let mut i = 0;
+        while i < n { unsafe { *d.add(i) = *s.add(i) }; i += 1; }
+    } else {
+        let mut i = n;
+        while i > 0 { i -= 1; unsafe { *d.add(i) = *s.add(i) }; }
+    }
+    d
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memset(d: *mut u8, v: i32, n: usize) -> *mut u8 {
+    let mut i = 0;
+    while i < n { unsafe { *d.add(i) = v as u8 }; i += 1; }
+    d
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+    let mut i = 0;
+    while i < n {
+        let (x, y) = unsafe { (*a.add(i), *b.add(i)) };
+        if x != y { return x as i32 - y as i32 }
+        i += 1;
+    }
+    0
+}

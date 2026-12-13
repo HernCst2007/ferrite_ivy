@@ -106,10 +106,10 @@ Write-Host "QEMU_PID=$($p.Id)"
 $deadline = (Get-Date).AddSeconds($TimeoutSec)
 $matched = $false
 while ((Get-Date) -lt $deadline) {
-    if ($p.HasExited) { break }
     if ($Until -and (Test-Path $Serial)) {
         if ((Get-Content $Serial -Raw -ErrorAction SilentlyContinue) -match $Until) { $matched = $true; break }
     }
+    if ($p.HasExited) { break }
     # Poll fast: userspace runs and powers off within a few hundred ms of the
     # USERSPACE marker, so a 500 ms poll made -Shot lose the race to poweroff.
     Start-Sleep -Milliseconds 50
@@ -131,8 +131,10 @@ if ($Hmp) {
 if ($Then) {
     $matched = $false
     while ((Get-Date) -lt $deadline) {
-        if ($p.HasExited) { break }
+        # Check the serial before HasExited: a guest that powers off right after
+        # printing the marker would otherwise report a false miss.
         if ((Get-Content $Serial -Raw -ErrorAction SilentlyContinue) -match $Then) { $matched = $true; break }
+        if ($p.HasExited) { break }
         Start-Sleep -Milliseconds 50
     }
     if (-not $matched) { Write-Host "THEN_MISS=$Then" }
