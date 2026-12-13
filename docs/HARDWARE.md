@@ -42,6 +42,49 @@ only display is the firmware framebuffer (`fbcon`, `efifb=`); there is no
 GOP/DRM desktop, Wayland, or CUDA. `--features nvidia` / `nvdriver` remain
 Haswell+/RTX-class builds only.
 
+## ISO live (UEFI) com teclado e mouse
+
+O pendrive e' gravado a partir de um ISO UEFI-only (ISO9660 + El Torito EFI)
+que embute uma imagem FAT16 com o loader, o kernel **release**, o initramfs e a
+linha de comando do kernel. Tudo e' gerado sem ferramentas externas:
+
+```powershell
+powershell -File scripts\windows\build.ps1 -Release    # kernel release (obrigatorio: o ISO nao usa o debug)
+powershell -File scripts\windows\mkinitramfs.ps1      # build\initramfs.cpio (/init interativo)
+powershell -File scripts\windows\mkiso.ps1            # build\ferrite-usb.img + build\ferrite.iso
+```
+
+Grave **build\ferrite.iso** no pendrive com o Rufus em modo **DD** (ou use
+**build\ferrite-usb.img**, que e' a mesma carga utile sem o embrulho ISO).
+Depois de alterar o kernel, rode `mkiso.ps1` de novo: o ISO carrega uma copia
+do binario.
+
+Teste antes de gravar no pendrive (OVMF, igual ao firmware da placa):
+
+```powershell
+powershell -File scripts\windows\boot-iso.ps1 -Until "USERSPACE" -Hmp "sendkey h;sendkey i;sendkey ret" -Then "got: hi"
+```
+
+O que funciona:
+
+- **Teclado PS/2 (i8042)**: o driver em `kernel/src/arch/ps2.rs` converte os
+  scancodes set 1 e alimenta o console TTY; as teclas aparecem na tela
+  (fbcon) e no serial. O `/init` ecoa cada linha (`ferrite-init: got: hi`).
+- **Mouse PS/2**: vira um evdev (`/dev/input/eventN`, `PS/2 Generic Mouse`) e o
+  `/init` imprime `mouse dx=.. dy=.. btn=..` a cada evento.
+- **Boot sem ninguem digitando**: apos 30 s sem entrada o `/init` sai com
+  status 0 e o kernel desliga limpo (`QEMU_EXIT=1`).
+
+Limites conhecidos:
+
+- O ISO e' **somente UEFI** (nao ha entrada BIOS/CSM).
+- O caminho de entrada e' **PS/2**: teclado e mouse USB so funcionam se o BIOS
+  exposes-los via "Legacy USB Support" (emulacao i8042). A placa H61 deste
+  projeto so tem EHCI, e o kernel ainda nao tem driver EHCI - o proximo
+  passo seria esse driver, ou um teclado/mouse PS/2 fisico.
+- O `screendump` do QEMU mostra o console do firmware: depois do loader mudar
+  o modo GOP, o kernel escreve no framebuffer linear (2560x1600 no QEMU), que
+  o `screendump` do QEMU nao captura.
 ## Verifying on QEMU (TCG, no KVM)
 
 ```powershell
