@@ -21,7 +21,10 @@ param(
     [int]$HmpDelayMs = 200,
     [string]$Then = "",
     # -Iso boots a UEFI ISO through OVMF instead of -kernel/-initrd.
-    [string]$Iso = ""
+    [string]$Iso = "",
+    # Extra QEMU arguments appended verbatim (split on whitespace), e.g.
+    # "-device ich9-usb-uhci1,id=uhci1 -device usb-kbd,bus=uhci1.0".
+    [string]$QemuExtra = ""
 )
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -102,6 +105,9 @@ $qargs = @(
     "-device", "isa-debug-exit,iobase=0xf4,iosize=4",
     "-monitor", ("tcp:127.0.0.1:{0},server,nowait" -f $Port)
 )
+if ($QemuExtra) {
+    foreach ($tok in ($QemuExtra -split '\s+' | Where-Object { $_ -ne "" })) { $qargs += $tok }
+}
 if ($IsoAbs) {
     $qargs += @(
         "-drive", "if=pflash,format=raw,readonly=on,file=$FwCode",

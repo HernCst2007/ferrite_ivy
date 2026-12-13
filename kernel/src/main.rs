@@ -168,6 +168,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     nvme::init();
     arch::ps2::init();
     usb::init();
+    usb::uhci::init();
     inet::init(bi.cmdline);
     sound::init();
     if bi.cmdline.split(' ').any(|a| a == "strace") { syscall::STRACE.store(true, core::sync::atomic::Ordering::Relaxed); }

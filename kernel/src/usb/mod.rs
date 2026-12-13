@@ -3,6 +3,7 @@ pub mod hid;
 pub mod hid_parse;
 pub mod msc;
 pub mod uvc;
+pub mod uhci;
 pub mod xhci;
 
 use alloc::format;
