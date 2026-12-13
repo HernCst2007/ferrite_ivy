@@ -133,6 +133,10 @@ pub const MSR_GS_BASE: u32 = 0xC000_0101;
 pub const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
 pub const MSR_TSC_AUX: u32 = 0xC000_0103;
 pub const MSR_TSC_DEADLINE: u32 = 0x6E0;
+/// x2APIC periodic-timer MSRs (fallback when TSC-deadline is absent, e.g. QEMU TCG).
+pub const MSR_X2APIC_TMICT: u32 = 0x838; // initial count
+pub const MSR_X2APIC_TMCCT: u32 = 0x839; // current count (read-only)
+pub const MSR_X2APIC_TDCR: u32 = 0x83E; // divide configuration
 pub const MSR_APIC_BASE: u32 = 0x1B;
 pub const MSR_TSC_ADJUST: u32 = 0x3B;
 pub const MSR_PAT: u32 = 0x277;

@@ -405,6 +405,19 @@ fn reprogram_local_inner(from_idle_irq: bool) {
             next = next.min(now().saturating_add(WATCHDOG_TICK_NS));
         }
     }
+    if !crate::irq::has_tsc_deadline() {
+        // Periodic fallback (QEMU TCG & co.): the LAPIC ticks at a fixed 1 kHz
+        // cadence and timer_irq() re-evaluates `next` on every tick. Assert the
+        // periodic programming on every pass (idempotent; also covers the
+        // first arm right after calibration, whose TMICT load was u32::MAX).
+        // `timer_armed` still tracks the logical deadline for slice accounting.
+        if next < pc.timer_armed.load(Ordering::Relaxed) {
+            pc.timer_armed.store(next, Ordering::Relaxed);
+        }
+        crate::irq::arm_periodic();
+        cpu::irq_restore(irq);
+        return;
+    }
     if next < pc.timer_armed.load(Ordering::Relaxed) {
         pc.timer_armed.store(next, Ordering::Relaxed);
         let tsc = TSC0.load(Ordering::Relaxed).saturating_add(ns_to_tsc(next));

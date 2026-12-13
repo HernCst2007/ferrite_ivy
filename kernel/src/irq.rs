@@ -14,6 +14,74 @@ const X2APIC_SVR: u32 = 0x80F;
 const X2APIC_ICR: u32 = 0x830;
 const X2APIC_LVT_TIMER: u32 = 0x832;
 const X2APIC_ID: u32 = 0x802;
+const X2APIC_TMICT: u32 = MSR_X2APIC_TMICT;
+const X2APIC_TDCR: u32 = MSR_X2APIC_TDCR;
+
+/// True when CPUID.1:ECX[24] (TSC-deadline) is present. QEMU TCG does NOT
+/// implement it (warning: "TCG doesn't support requested feature:
+/// CPUID[eax=01h].ECX.tsc-deadline"), so the deadline timer silently never
+/// fires there and the scheduler never switches to PID 1. Real Ivy Bridge
+/// hardware has it. Cached after first BSP detection; APs read the same value.
+static HAS_TSC_DEADLINE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static PERIODIC_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// LAPIC timer frequency in Hz, calibrated once for the periodic fallback.
+/// Atomics (not `static mut`) so they can be read from log/format code
+/// without tripping Rust 2024's `static_mut_refs` deny.
+static PERIODIC_HZ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Divide value programmed into TDCR for the periodic fallback (1 << n).
+static PERIODIC_DIV: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
+/// Detect TSC-deadline support (CPUID.1:ECX[24]).
+pub fn has_tsc_deadline() -> bool {
+    HAS_TSC_DEADLINE.load(core::sync::atomic::Ordering::Relaxed)
+}
+fn detect_tsc_deadline() {
+    let (_, _, ecx1, _) = cpuid(1, 0);
+    HAS_TSC_DEADLINE.store(ecx1 & (1 << 24) != 0, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Calibrate the LAPIC bus clock for the periodic fallback: program divide=1,
+/// load TMICT=0xFFFF_FFFF, time how long the counter takes to count down
+/// 10 ms worth of bus cycles using the invariant TSC.
+/// Only called on the BSP before APs start (single-threaded calibration).
+fn calibrate_periodic() {
+    unsafe {
+        // Periodic mode, divide 1 (TDCR=0b1011), unmask, vector TIMER_VEC.
+        wrmsr(X2APIC_TDCR, 0b1011);
+        wrmsr(X2APIC_LVT_TIMER, (0b01 << 17) | TIMER_VEC as u64);
+        wrmsr(X2APIC_TMICT, 0xFFFF_FFFF);
+        let t0 = crate::time::now();
+        // Wait until TMCCT has counted down a full 10 ms of bus time: poll
+        // until either the counter wrapped (very fast bus) or 20 ms elapsed.
+        // Simpler robust method: measure counts consumed in exactly 10 ms.
+        let mut spins = 0u64;
+        while crate::time::now().saturating_sub(t0) < 10_000_000 && spins < 200_000_000 {
+            core::hint::spin_loop();
+            spins += 1;
+        }
+        let cnt0 = rdmsr(MSR_X2APIC_TMCCT);
+        let t1 = crate::time::now();
+        // Second sample 10 ms later: delta counts / delta seconds = bus Hz.
+        let mut spins = 0u64;
+        while crate::time::now().saturating_sub(t1) < 10_000_000 && spins < 200_000_000 {
+            core::hint::spin_loop();
+            spins += 1;
+        }
+        let cnt1 = rdmsr(MSR_X2APIC_TMCCT);
+        let dt_ns = crate::time::now().saturating_sub(t1).max(1);
+        let elapsed = cnt0.wrapping_sub(cnt1) as u64; // counts consumed in dt_ns
+        let hz = (elapsed as u128 * 1_000_000_000u128 / dt_ns as u128) as u64;
+        PERIODIC_HZ.store(if hz == 0 { 100_000_000 } else { hz }, core::sync::atomic::Ordering::Relaxed);
+        PERIODIC_DIV.store(1, core::sync::atomic::Ordering::Relaxed);
+        // Keep the timer running in periodic mode; count is reloaded by HW.
+        PERIODIC_READY.store(true, core::sync::atomic::Ordering::Relaxed);
+        crate::println!(
+            "ferrite: lapic timer: no TSC-deadline (CPUID.1:ECX[24]=0), periodic fallback at {} Hz (divide {})",
+            PERIODIC_HZ.load(core::sync::atomic::Ordering::Relaxed),
+            PERIODIC_DIV.load(core::sync::atomic::Ordering::Relaxed)
+        );
+    }
+}
 
 static mut IOAPIC: u64 = 0;
 /// 0 = off (bare metal or -kvm-pv-ipi), 1 = KVM PV IPI via Intel `vmcall`, 2 = AMD `vmmcall`.
@@ -47,9 +115,25 @@ pub fn init_local() {
         }
         wrmsr(0x828, 0); // clear ESR
         wrmsr(X2APIC_SVR, 0x100 | SPURIOUS_VEC as u64);
-        // TSC-deadline mode (deadline = 0 disarms the timer until programmed)
-        wrmsr(X2APIC_LVT_TIMER, (0b10 << 17) | TIMER_VEC as u64);
-        wrmsr(MSR_TSC_DEADLINE, 0);
+        detect_tsc_deadline();
+        if has_tsc_deadline() {
+            // TSC-deadline mode (deadline = 0 disarms the timer until programmed)
+            wrmsr(X2APIC_LVT_TIMER, (0b10 << 17) | TIMER_VEC as u64);
+            wrmsr(MSR_TSC_DEADLINE, 0);
+        } else if crate::arch::gdt::cpu_id_safe() == 0 && !PERIODIC_READY.load(core::sync::atomic::Ordering::Relaxed) {
+            // BSP without TSC-deadline (e.g. QEMU TCG): calibrate the periodic
+            // LAPIC timer; APs reuse the calibrated constants via APIC base/init.
+            calibrate_periodic();
+        } else if PERIODIC_READY.load(core::sync::atomic::Ordering::Relaxed) {
+            // AP without TSC-deadline: same periodic programming as the BSP.
+            // arm_periodic() is defined below; it programs TDCR/LVT/TMICT.
+            arm_periodic();
+        } else {
+            // AP before BSP calibration finished (should not happen: APs start
+            // after BSP init_local) -- leave timer masked; BSP calibration will
+            // enable it on next reprogram. Mask bit 16 set.
+            wrmsr(X2APIC_LVT_TIMER, (1 << 16) | TIMER_VEC as u64);
+        }
     }
 }
 
@@ -197,7 +281,33 @@ pub fn route(gsi: u32) {
 #[inline]
 pub fn eoi() { unsafe { wrmsr(X2APIC_EOI, 0) } }
 
-pub fn set_deadline(tsc: u64) { unsafe { wrmsr(MSR_TSC_DEADLINE, tsc) } }
+pub fn set_deadline(tsc: u64) {
+    if has_tsc_deadline() {
+        unsafe { wrmsr(MSR_TSC_DEADLINE, tsc) }
+    } else {
+        // Periodic fallback (e.g. QEMU TCG without TSC-deadline): the LAPIC
+        // reloads TMICT on every expiry, ticking at a fixed calibrated rate.
+        arm_periodic();
+    }
+}
+
+/// (Re)arm the periodic LAPIC timer. No-op when TSC-deadline is present or
+/// calibration has not run yet.
+pub fn arm_periodic() {
+    if has_tsc_deadline() || !PERIODIC_READY.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let div = PERIODIC_DIV.load(core::sync::atomic::Ordering::Relaxed).max(1);
+    let hz = PERIODIC_HZ.load(core::sync::atomic::Ordering::Relaxed);
+    if hz == 0 { return }
+    // 1 kHz cadence: count = bus_hz / 1000 / divide (divide register is 1).
+    let count = ((hz / 1000) / div as u64).max(1);
+    unsafe {
+        wrmsr(X2APIC_TDCR, 0b1011);
+        wrmsr(X2APIC_LVT_TIMER, (0b01 << 17) | TIMER_VEC as u64);
+        wrmsr(X2APIC_TMICT, count.min(u32::MAX as u64));
+    }
+}
 
 /// MSI/MSI-X vectors: 56..=127 (32..=55 belong to the IOAPIC's 24 GSIs).
 pub const MSI_FIRST: u8 = 56;
