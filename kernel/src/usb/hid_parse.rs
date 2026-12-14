@@ -283,6 +283,136 @@ pub fn parse_mouse_report_desc(desc: &[u8]) -> Option<MouseLayout> {
     None
 }
 
+/// Layout of a keyboard input report (boot-compatible).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyboardLayout {
+    /// Report ID, when the device numbers its reports.
+    pub report_id: Option<u8>,
+    /// Bit offset of the modifier byte inside the report data (after the ID).
+    pub mod_off: u16,
+    /// Bit offset of the first keycode byte inside the report data.
+    pub key_off: u16,
+    /// Number of keycode slots.
+    pub n_keys: u8,
+    /// Report length in bytes, including the report ID byte.
+    pub report_len: usize,
+}
+
+/// Parses a USB HID Report Descriptor and extracts the keyboard input layout:
+/// the modifier byte and the keycode array, plus the report ID when the device
+/// numbers its reports (the report data then starts with that ID byte).
+pub fn parse_keyboard_report_desc(desc: &[u8]) -> Option<KeyboardLayout> {
+    #[derive(Clone, Copy, Default)]
+    struct Rep {
+        bits: u16,
+        mods: Option<u16>,
+        keys: Option<(u16, u8)>,
+    }
+    let mut reps: Vec<(u8, Rep)> = Vec::new();
+    let mut usage_page = 0u32;
+    let mut report_size = 0u16;
+    let mut report_count = 0u16;
+    let mut report_id = 0u8;
+    let mut any_report_id = false;
+    let mut usages: Vec<u32> = Vec::new();
+    let mut usage_min: Option<u32> = None;
+    let mut usage_max: Option<u32> = None;
+    let mut pos = 0usize;
+    while pos < desc.len() {
+        let prefix = desc[pos];
+        pos += 1;
+        if prefix == 0xFE {
+            if pos >= desc.len() { break }
+            let dsz = desc[pos] as usize;
+            pos = pos.saturating_add(2 + dsz);
+            continue;
+        }
+        let sz = match prefix & 0x03 { 0 => 0usize, 1 => 1, 2 => 2, _ => 4 };
+        if pos + sz > desc.len() { break }
+        let raw_u = match sz {
+            0 => 0u32,
+            1 => desc[pos] as u32,
+            2 => u16::from_le_bytes([desc[pos], desc[pos + 1]]) as u32,
+            _ => u32::from_le_bytes([desc[pos], desc[pos + 1], desc[pos + 2], desc[pos + 3]]),
+        };
+        pos += sz;
+        let typ = (prefix >> 2) & 0x03;
+        let tag = (prefix >> 4) & 0x0f;
+        match typ {
+            // Main items
+            0 => {
+                if tag == 0x08 {
+                    // Input
+                    let idx = match reps.iter().position(|r| r.0 == report_id) {
+                        Some(i) => i,
+                        None => {
+                            reps.push((report_id, Rep::default()));
+                            reps.len() - 1
+                        }
+                    };
+                    let start = reps[idx].1.bits;
+                    let is_const = (raw_u & 0x01) != 0;
+                    if usage_page == 0x0007 && !is_const {
+                        let (umin, umax) = if !usages.is_empty() {
+                            let lo = usages.iter().map(|u| u & 0xffff).min().unwrap_or(0);
+                            let hi = usages.iter().map(|u| u & 0xffff).max().unwrap_or(0);
+                            (lo, hi)
+                        } else {
+                            (
+                                usage_min.map(|u| u & 0xffff).unwrap_or(0),
+                                usage_max.map(|u| u & 0xffff).unwrap_or(0),
+                            )
+                        };
+                        if report_size == 1 && report_count == 8 && umin == 0xE0 && umax == 0xE7 {
+                            reps[idx].1.mods = Some(start);
+                        } else if report_size == 8 && (1..=16).contains(&report_count) && umax >= 0x04 {
+                            reps[idx].1.keys = Some((start, report_count as u8));
+                        }
+                    }
+                    reps[idx].1.bits = start.saturating_add(report_size.saturating_mul(report_count));
+                }
+                usages.clear();
+                usage_min = None;
+                usage_max = None;
+            }
+            // Global items
+            1 => match tag {
+                0x00 => usage_page = raw_u,
+                0x07 => report_size = raw_u.min(32) as u16,
+                0x08 => {
+                    report_id = raw_u as u8;
+                    any_report_id = true;
+                }
+                0x09 => report_count = raw_u.min(32) as u16,
+                _ => {}
+            },
+            // Local items
+            2 => {
+                let full_u = if sz == 4 { raw_u } else { (usage_page << 16) | (raw_u & 0xffff) };
+                match tag {
+                    0x00 => { if usages.len() < 16 { usages.push(full_u); } }
+                    0x01 => usage_min = Some(full_u),
+                    0x02 => usage_max = Some(full_u),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    for (rid, rep) in reps {
+        if let (Some(mods), Some((keys, count))) = (rep.mods, rep.keys) {
+            return Some(KeyboardLayout {
+                report_id: if any_report_id { Some(rid) } else { None },
+                mod_off: mods,
+                key_off: keys,
+                n_keys: count,
+                report_len: (rep.bits as usize).div_ceil(8) + if any_report_id { 1 } else { 0 },
+            });
+        }
+    }
+    None
+}
+
 /// A HID interface found in a USB configuration descriptor.
 pub(crate) struct HidInterface {
     /// Interface number.

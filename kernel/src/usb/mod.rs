@@ -19,6 +19,13 @@ use crate::mm::{frame, p2v, PAGE_SIZE};
 use crate::sync::SpinLock;
 use xhci::Xhci;
 
+/// True when the kernel command line carries `usbdbg`: log every HID report
+/// descriptor and every change of a raw input report. It feeds the comparison
+/// with the layout the device reports, on real hardware and in QEMU.
+pub(crate) fn debug() -> bool {
+    crate::cmdline().split(' ').any(|a| a == "usbdbg")
+}
+
 /// EHCI/UHCI descriptors are addressed with 32-bit pointers, so their DMA
 /// pages must live below the 4 GiB line.
 pub(crate) const DMA_MAX_PFN: usize = 1024 * 1024;

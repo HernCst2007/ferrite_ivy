@@ -11,7 +11,10 @@ use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use super::hid;
-use super::hid_parse::{parse_hid_interfaces, parse_mouse_report_desc, HidInterface, MouseLayout};
+use super::hid_parse::{
+    parse_hid_interfaces, parse_keyboard_report_desc, parse_mouse_report_desc, HidInterface,
+    KeyboardLayout, MouseLayout,
+};
 use super::Pool;
 use crate::mm::p2v;
 use crate::pci::Dev;
@@ -171,10 +174,16 @@ struct HidPipe {
     iface: u8,
     kind: Kind,
     fails: u32,
+    /// Last raw report logged by `usbdbg` (diagnostics).
+    last: [u8; 16],
+    /// Length of `last` (diagnostics).
+    last_len: u8,
 }
 
 enum Kind {
-    Keyboard,
+    /// Keyboard pipe: the report layout when the device describes its reports,
+    /// None when it only speaks the boot protocol.
+    Keyboard(Option<KeyboardLayout>),
     Mouse(MouseLayout),
 }
 
@@ -194,6 +203,8 @@ pub struct Ehci {
     next_addr: core::sync::atomic::AtomicU8,
     /// Polled HID interfaces.
     hid: SpinLock<Vec<HidPipe>>,
+    /// `usbdbg`: log descriptors and raw report changes.
+    dbg: bool,
 }
 
 static CONTROLLERS: SpinLock<Vec<Arc<Ehci>>> = SpinLock::new(Vec::new());
@@ -610,41 +621,103 @@ impl Ehci {
     fn attach_hid(&self, dev: &Device, vid: u16, pid: u16, config: &[u8]) {
         for iface in parse_hid_interfaces(config) {
             if iface.ep == 0 { continue }
+            // Nothing can be said about an interface that declares no boot
+            // protocol and has no report descriptor.
+            if iface.protocol == 0 && iface.rdesc_len == 0 { continue }
+            // SET_IDLE(0): the device reports only when its state changes
+            // instead of repeating the last report on every poll.
+            self.set_idle(dev, iface.number);
             match iface.protocol {
                 // Boot keyboard (protocol 1) and boot mouse (protocol 2).
                 1 => {
-                    self.set_protocol(dev, iface.number, 0);
-                    let key = hid::hid_key(self.transport, dev.addr, iface.ep);
-                    let phys = format!("usb-ehci-{}/input{}", dev.addr, iface.number);
-                    if hid::keyboard_device(key, "EHCI HID Keyboard".into(), phys, vid, pid).is_none() { continue }
-                    self.hid.lock().push(HidPipe {
-                        key, dev: *dev, iface: iface.number, kind: Kind::Keyboard, fails: 0,
-                    });
-                    crate::println!(
-                        "usb-ehci: hid keyboard dev={} ep={} maxpkt={} speed={}",
-                        dev.addr, iface.ep, iface.max_pkt, dev.speed
-                    );
+                    // A device that describes its reports numbers them, and the
+                    // report data then starts with the ID byte: read the
+                    // descriptor and stay in the report protocol. Only devices
+                    // without a usable descriptor fall back to the boot
+                    // protocol, whose report has no ID byte.
+                    let kbd = self.keyboard_layout(dev, &iface);
+                    if kbd.is_none() {
+                        self.set_protocol(dev, iface.number, 0);
+                    }
+                    self.register_keyboard(dev, vid, pid, &iface, kbd);
                 }
                 2 => {
                     let Some(layout) = self.mouse_layout(dev, &iface) else {
                         crate::println!("usb-ehci: dev {}: HID mouse report descriptor not understood", dev.addr);
                         continue;
                     };
-                    let key = hid::hid_key(self.transport, dev.addr, iface.ep);
-                    let phys = format!("usb-ehci-{}/input{}", dev.addr, iface.number);
-                    if hid::mouse_device(key, "EHCI HID Mouse".into(), phys, vid, pid, layout).is_none() { continue }
-                    self.hid.lock().push(HidPipe {
-                        key, dev: *dev, iface: iface.number, kind: Kind::Mouse(layout), fails: 0,
-                    });
-                    crate::println!(
-                        "usb-ehci: hid mouse dev={} ep={} maxpkt={} speed={} rid={:?}",
-                        dev.addr, iface.ep, iface.max_pkt, dev.speed, layout.report_id
-                    );
+                    self.register_mouse(dev, vid, pid, &iface, layout);
                 }
-                other => crate::println!(
-                    "usb-ehci: dev {}: HID protocol {} not supported", dev.addr, other
-                ),
+                // Many keyboards and some mice announce no boot protocol at
+                // all (bInterfaceProtocol 0): their report descriptor says
+                // what they are.
+                other => {
+                    if let Some(kbd) = self.keyboard_layout(dev, &iface) {
+                        self.register_keyboard(dev, vid, pid, &iface, Some(kbd));
+                    } else if let Some(layout) = self.mouse_layout(dev, &iface) {
+                        self.register_mouse(dev, vid, pid, &iface, layout);
+                    } else {
+                        crate::println!(
+                            "usb-ehci: dev {}: HID interface {} (protocol {}) not understood",
+                            dev.addr, iface.number, other
+                        );
+                    }
+                }
             }
+        }
+    }
+
+    /// Registers a keyboard interface and its polled pipe.
+    fn register_keyboard(
+        &self,
+        dev: &Device,
+        vid: u16,
+        pid: u16,
+        iface: &HidInterface,
+        kbd: Option<KeyboardLayout>,
+    ) {
+        let key = hid::hid_key(self.transport, dev.addr, iface.ep);
+        let phys = format!("usb-ehci-{}/input{}", dev.addr, iface.number);
+        if hid::keyboard_device(key, "EHCI HID Keyboard".into(), phys, vid, pid).is_none() { return }
+        self.hid.lock().push(HidPipe {
+            key, dev: *dev, iface: iface.number, kind: Kind::Keyboard(kbd), fails: 0,
+            last: [0; 16], last_len: 0,
+        });
+        crate::println!(
+            "usb-ehci: hid keyboard dev={} ep={} maxpkt={} speed={} layout={:?}",
+            dev.addr, iface.ep, iface.max_pkt, dev.speed,
+            kbd.map(|l| (l.report_id, l.report_len, l.n_keys))
+        );
+    }
+
+    /// Registers a mouse interface and its polled pipe.
+    fn register_mouse(
+        &self,
+        dev: &Device,
+        vid: u16,
+        pid: u16,
+        iface: &HidInterface,
+        layout: MouseLayout,
+    ) {
+        let key = hid::hid_key(self.transport, dev.addr, iface.ep);
+        let phys = format!("usb-ehci-{}/input{}", dev.addr, iface.number);
+        if hid::mouse_device(key, "EHCI HID Mouse".into(), phys, vid, pid, layout).is_none() { return }
+        self.hid.lock().push(HidPipe {
+            key, dev: *dev, iface: iface.number, kind: Kind::Mouse(layout), fails: 0,
+            last: [0; 16], last_len: 0,
+        });
+        crate::println!(
+            "usb-ehci: hid mouse dev={} ep={} maxpkt={} speed={} rid={:?}",
+            dev.addr, iface.ep, iface.max_pkt, dev.speed, layout.report_id
+        );
+    }
+
+    /// Logs a raw report descriptor in 32-byte lines when `usbdbg` is set.
+    fn log_desc(&self, tag: &str, desc: &[u8]) {
+        if !self.dbg { return }
+        crate::println!("usb-ehci: {} rdesc {} bytes", tag, desc.len());
+        for chunk in desc.chunks(32) {
+            crate::println!("usb-ehci:   {:02x?}", chunk);
         }
     }
 
@@ -658,9 +731,22 @@ impl Ehci {
                 req as u8, (req >> 8) as u8,
             ];
             if let Ok(got) = self.control(dev, &setup, true, &mut rdesc) {
+                self.log_desc("mouse", &rdesc[..got]);
                 if let Some(layout) = parse_mouse_report_desc(&rdesc[..got]) {
                     self.set_protocol(dev, iface.number, 1);
+                    if let (Some(xf), Some(yf)) = (layout.x, layout.y) {
+                        crate::println!(
+                            "usb-ehci: mouse layout rid={:?} btns={} x=({},{}b) y=({},{}b) wheel={:?} min_bytes={}",
+                            layout.report_id, layout.n_buttons,
+                            xf.bit_off, xf.bit_len, yf.bit_off, yf.bit_len,
+                            layout.wheel.map(|w| (w.bit_off, w.bit_len)),
+                            layout.min_bytes
+                        );
+                    }
                     return Some(layout);
+                }
+                if self.dbg {
+                    crate::println!("usb-ehci: mouse rdesc did not parse; boot layout");
                 }
             }
         }
@@ -669,8 +755,39 @@ impl Ehci {
         Some(MouseLayout::boot())
     }
 
+    /// Reads the report descriptor of a keyboard interface and extracts its
+    /// input layout (modifier byte, keycodes and report ID).
+    fn keyboard_layout(&self, dev: &Device, iface: &HidInterface) -> Option<KeyboardLayout> {
+        if iface.rdesc_len == 0 { return None }
+        let req = (iface.rdesc_len as usize).min(MAX_RDESC);
+        let mut rdesc = alloc::vec![0u8; req];
+        let setup = [
+            0x81, 0x06, 0x00, 0x22, iface.number, 0x00,
+            req as u8, (req >> 8) as u8,
+        ];
+        let got = self.control(dev, &setup, true, &mut rdesc).ok()?;
+        self.log_desc("keyboard", &rdesc[..got]);
+        let layout = parse_keyboard_report_desc(&rdesc[..got]);
+        if self.dbg {
+            match layout {
+                Some(l) => crate::println!(
+                    "usb-ehci: keyboard layout rid={:?} mod={}b key={}b n={} len={}",
+                    l.report_id, l.mod_off, l.key_off, l.n_keys, l.report_len
+                ),
+                None => crate::println!("usb-ehci: keyboard rdesc did not parse; boot protocol"),
+            }
+        }
+        layout
+    }
+
     fn set_protocol(&self, dev: &Device, iface: u8, protocol: u8) {
         let setup = [0x21, 0x0B, protocol, 0x00, iface, 0x00, 0x00, 0x00];
+        let _ = self.control(dev, &setup, false, &mut []);
+    }
+
+    /// SET_IDLE(0): infinite idle rate, a report only on a state change.
+    fn set_idle(&self, dev: &Device, iface: u8) {
+        let setup = [0x21, 0x0A, 0x00, 0x00, iface, 0x00, 0x00, 0x00];
         let _ = self.control(dev, &setup, false, &mut []);
     }
 
@@ -679,11 +796,11 @@ impl Ehci {
         let mut pipes = self.hid.lock();
         for pipe in pipes.iter_mut() {
             if pipe.fails >= HID_FAILS { continue }
-            let rid = match pipe.kind {
-                Kind::Mouse(layout) => layout.report_id,
-                Kind::Keyboard => None,
+            let (rid, len) = match &pipe.kind {
+                Kind::Mouse(layout) => (layout.report_id, MAX_REPORT),
+                Kind::Keyboard(Some(l)) => (l.report_id, l.report_len.min(MAX_REPORT)),
+                Kind::Keyboard(None) => (None, 8),
             };
-            let len = if rid.is_none() && matches!(pipe.kind, Kind::Keyboard) { 8 } else { MAX_REPORT };
             let mut buf = [0u8; MAX_REPORT];
             let setup = [
                 0xA1, 0x01, 0x01, rid.unwrap_or(0), pipe.iface, 0x00,
@@ -706,9 +823,48 @@ impl Ehci {
                 }
             };
             pipe.fails = 0;
+            // A device can repeat the last report, and a relative report (a
+            // mouse delta) must be applied once: identical bytes carry no new
+            // input, so they are dropped.
+            let raw = &buf[..got.min(16)];
+            let repeat = raw.len() == pipe.last_len as usize && raw == &pipe.last[..raw.len()];
+            if self.dbg && !repeat {
+                crate::println!(
+                    "usb-ehci: hid dev={} iface={} got={} raw={:02x?}",
+                    pipe.dev.addr, pipe.iface, got, raw
+                );
+            }
+            pipe.last = [0; 16];
+            pipe.last[..raw.len()].copy_from_slice(raw);
+            pipe.last_len = raw.len() as u8;
+            if repeat { continue }
             match &pipe.kind {
-                Kind::Keyboard => {
-                    if got >= 8 { hid::feed_report(pipe.key, &buf[..8]) }
+                Kind::Keyboard(layout) => {
+                    // The report data starts with the report ID when the device
+                    // numbers its reports; some devices answer GET_REPORT
+                    // without it.
+                    let payload: &[u8] = match (layout, rid) {
+                        (Some(l), Some(id)) if l.report_id == Some(id) && got > 0 && buf[0] == id => {
+                            &buf[1..got]
+                        }
+                        _ => &buf[..got],
+                    };
+                    match layout {
+                        Some(l) => {
+                            // Rebuild the 8-byte boot report the HID layer expects.
+                            let mut boot = [0u8; 8];
+                            let mo = (l.mod_off / 8) as usize;
+                            if mo < payload.len() { boot[0] = payload[mo]; }
+                            for i in 0..l.n_keys as usize {
+                                let ko = (l.key_off / 8) as usize + i;
+                                if 2 + i < 8 && ko < payload.len() { boot[2 + i] = payload[ko]; }
+                            }
+                            hid::feed_report(pipe.key, &boot);
+                        }
+                        None => {
+                            if got >= 8 { hid::feed_report(pipe.key, &buf[..8]) }
+                        }
+                    }
                 }
                 Kind::Mouse(layout) => match layout.report_id {
                     // GET_REPORT answers without the report ID byte.
@@ -857,6 +1013,7 @@ fn init_controller(dev: &Dev) -> Option<Ehci> {
         transport: 0,
         next_addr: core::sync::atomic::AtomicU8::new(1),
         hid: SpinLock::new(Vec::new()),
+        dbg: false,
     };
     // Intel needs the controller running before the root hub reports a
     // connect (ehci_run: CMD_RUN, then CONFIGFLAG, then wait for HCHalted=0).
@@ -911,6 +1068,7 @@ pub fn init() {
             continue;
         };
         ctrl.transport = hid::HID_TRANSPORT_EHCI + CONTROLLERS.lock().len() as u32;
+        ctrl.dbg = super::debug();
         let ctrl = Arc::new(ctrl);
         crate::println!("usb-ehci: ctl {} ports={}", dev.name(), ctrl.ports);
         for port in 0..ctrl.ports {

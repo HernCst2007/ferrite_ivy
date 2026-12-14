@@ -133,6 +133,7 @@ rm -f /tmp/ferrite-nvidia.stripped && sync
 | `ferrite.poweroff` | Diagnostic boot mode: save `/var/log/ferrite-boot.log` and power off cleanly |
 | `ip=dhcp` | Start kernel DHCP client on wired NIC (`igc` / `virtio-net`) and populate `/proc/net/pnp` |
 | `strace` | Trace user syscalls to kernel log |
+| `usbdbg` | Log every HID report descriptor and every change of a raw input report (EHCI/UHCI) |
 
 ---
 

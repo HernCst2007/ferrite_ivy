@@ -117,6 +117,10 @@ struct IntrPipe {
     low_speed: bool,
     /// DATA0/DATA1 toggle state.
     toggle: bool,
+    /// Last raw report logged by `usbdbg` (diagnostics).
+    last: [u8; 16],
+    /// Length of `last` (diagnostics).
+    last_len: u8,
 }
 
 /// A USB device enumerated on a UHCI root hub port.
@@ -159,6 +163,8 @@ pub struct Uhci {
     next_addr: core::sync::atomic::AtomicU8,
     /// Devices found on the root hub.
     devices: SpinLock<Vec<Device>>,
+    /// `usbdbg`: log raw report changes.
+    dbg: bool,
 }
 
 static CONTROLLERS: SpinLock<Vec<Arc<Uhci>>> = SpinLock::new(Vec::new());
@@ -375,6 +381,8 @@ impl Uhci {
             ep: iface.ep,
             low_speed: dev.low_speed,
             toggle: false,
+            last: [0; 16],
+            last_len: 0,
         });
         Some(())
     }
@@ -401,6 +409,20 @@ impl Uhci {
                 let data = unsafe {
                     core::slice::from_raw_parts(p.buf_va as *const u8, len.min(p.max_pkt))
                 };
+                if self.dbg {
+                    // Only a change of the raw report is interesting: the
+                    // device repeats the last report while it is idle.
+                    let raw = &data[..data.len().min(16)];
+                    if raw.len() != p.last_len as usize || raw != &p.last[..raw.len()] {
+                        crate::println!(
+                            "usb-uhci: hid dev={} ep={} got={} raw={:02x?}",
+                            p.addr, p.ep, data.len(), raw
+                        );
+                        p.last = [0; 16];
+                        p.last[..raw.len()].copy_from_slice(raw);
+                        p.last_len = raw.len() as u8;
+                    }
+                }
                 hid::feed_report(p.key, data);
             }
             // The toggle only advances on a successful transfer.
@@ -777,6 +799,7 @@ fn init_controller(dev: &Dev, io: u16, transport: u32) -> Option<Uhci> {
         transport,
         next_addr: core::sync::atomic::AtomicU8::new(1),
         devices: SpinLock::new(Vec::new()),
+        dbg: super::debug(),
     })
 }
 
