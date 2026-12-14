@@ -105,8 +105,6 @@ enum CtrlErr {
     /// the transfer pool ran out of room.
     Failed,
 }
-/// Port reset timeout.
-const RESET_TIMEOUT_NS: u64 = 500_000_000;
 /// Configuration descriptor ceiling, as in the UHCI driver.
 const MAX_CONFIG: usize = 512;
 /// Largest HID report read with GET_REPORT.
@@ -118,6 +116,9 @@ const HUB_RESET_TIMEOUT_NS: u64 = 2_000_000_000;
 const MAX_HUB_DEPTH: u8 = 4;
 /// HID poll interval.
 const POLL_NS: u64 = 10_000_000;
+/// Per-device GET_REPORT budget: an idle device holds the request with NAKs,
+/// so the whole poll interval must not be spent on one pipe.
+const POLL_TIMEOUT_NS: u64 = 3_000_000;
 /// Consecutive GET_REPORT failures before a HID pipe is given up.
 const HID_FAILS: u32 = 20;
 
@@ -193,11 +194,14 @@ static CONTROLLERS: SpinLock<Vec<Arc<Ehci>>> = SpinLock::new(Vec::new());
 
 // ===== Queue head / transfer descriptor accessors =====
 
-fn qtd_write(pa: u32, next: u32, token: u32, buf: u32) {
+/// `alt` is where the controller continues when a data stage ends early: a
+/// short packet retires the qTD and follows this link, and with an end marker
+/// it would halt the whole queue instead.
+fn qtd_write(pa: u32, next: u32, alt: u32, token: u32, buf: u32) {
     let td = p2v(pa as u64) as *mut Qtd;
     unsafe {
         core::ptr::write_volatile(core::ptr::addr_of_mut!((*td).next), next);
-        core::ptr::write_volatile(core::ptr::addr_of_mut!((*td).alt_next), LIST_END);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*td).alt_next), alt);
         core::ptr::write_volatile(core::ptr::addr_of_mut!((*td).buf) as *mut u32, buf);
         // The active bit goes last: the controller may fetch the descriptor
         // as soon as the chain is linked.
@@ -231,7 +235,9 @@ fn qh_init(qh: u32, next: u32, info1: u32) {
         core::ptr::write_volatile(core::ptr::addr_of_mut!((*hw).info2), 0);
         core::ptr::write_volatile(core::ptr::addr_of_mut!((*hw).qtd_next), LIST_END);
         core::ptr::write_volatile(core::ptr::addr_of_mut!((*hw).alt_next), LIST_END);
-        core::ptr::write_volatile(core::ptr::addr_of_mut!((*hw).token), QTD_HALT);
+        // A halted queue head blocks the async schedule, and the head of the
+        // reclamation list is never meant to be halted.
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*hw).token), 0);
     }
 }
 
@@ -296,6 +302,18 @@ impl Ehci {
         data_in: bool,
         data: &mut [u8],
     ) -> Result<usize, CtrlErr> {
+        self.control_timed(dev, setup, data_in, data, CTRL_TIMEOUT_NS)
+    }
+
+    /// Same as `control`, giving up after `timeout_ns`.
+    fn control_timed(
+        &self,
+        dev: &Device,
+        setup: &[u8; 8],
+        data_in: bool,
+        data: &mut [u8],
+        timeout_ns: u64,
+    ) -> Result<usize, CtrlErr> {
         let mut pool = self.pool.lock();
         pool.reset();
 
@@ -319,25 +337,26 @@ impl Ehci {
 
         // STATUS: zero length, DATA1, opposite direction of the data stage.
         let status_pid = if data_in && !data.is_empty() { PID_OUT } else { PID_IN };
-        qtd_write(status_td, LIST_END, td_token(0, status_pid, true), 0);
+        qtd_write(status_td, LIST_END, LIST_END, td_token(0, status_pid, true), 0);
 
         // DATA: starts at DATA1; the controller alternates within the qTD.
         if !data.is_empty() {
             let pid = if data_in { PID_IN } else { PID_OUT };
-            qtd_write(data_td, status_td, td_token(data.len(), pid, true), data_pa);
+            qtd_write(data_td, status_td, status_td, td_token(data.len(), pid, true), data_pa);
         }
 
         // SETUP: 8 bytes, DATA0.
         qtd_write(
             setup_td,
             if data.is_empty() { status_td } else { data_td },
+            LIST_END,
             td_token(8, PID_SETUP, false),
             setup_pa,
         );
         qh_activate(self.ctrl_qh, Self::dev_info1(dev, dev.mps as usize), Self::dev_info2(dev), setup_td);
 
         // The queue stays linked; poll the descriptors for completion.
-        let deadline = crate::time::now() + CTRL_TIMEOUT_NS;
+        let deadline = crate::time::now() + timeout_ns;
         let mut failure = 0u32;
         let result = loop {
             let st = qtd_token(status_td);
@@ -357,12 +376,26 @@ impl Ehci {
         let status = match result {
             Some(st) => st,
             None => {
-                crate::println!("usb-ehci: xfer addr={} failed status={:#x}", dev.addr, failure);
+                crate::println!(
+                    "usb-ehci: xfer addr={} failed status={:#x} setup={:#010x} data={:#010x} status={:#010x}",
+                    dev.addr, failure, qtd_token(setup_td), qtd_token(data_td), qtd_token(status_td)
+                );
+                if data_in && !data.is_empty() {
+                    let mut got = [0u8; 8];
+                    let n = data.len().min(8);
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(data_va as *const u8, got.as_mut_ptr(), n)
+                    };
+                    crate::println!("usb-ehci: xfer addr={} buffer={:02x?}", dev.addr, &got[..n]);
+                }
                 return Err(CtrlErr::Failed);
             }
         };
         if status & QTD_ERROR != 0 {
-            crate::println!("usb-ehci: xfer addr={} status error {:#x}", dev.addr, status);
+            crate::println!(
+                "usb-ehci: xfer addr={} status error {:#x} data={:#010x}",
+                dev.addr, status, qtd_token(data_td)
+            );
             return Err(CtrlErr::Failed);
         }
 
@@ -410,19 +443,18 @@ impl Ehci {
 
     /// Reads descriptors and configures a device sitting at address 0 behind
     /// `tt` (or on the root hub at high speed), then binds it.
-    fn probe(&self, speed: Speed, tt: Option<(u8, u8)>, depth: u8) {
+    fn probe(&self, speed: Speed, tt: Option<(u8, u8)>, depth: u8) -> bool {
         let mut dev = Device { addr: 0, mps: if speed == SPEED_HIGH { 64 } else { 8 }, speed, tt };
 
         // Device descriptor: 8 bytes first to learn bMaxPacketSize0.
         let get_desc8 = [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x08, 0x00];
         let mut hdr = [0u8; 8];
         let Ok(n) = self.control(&dev, &get_desc8, true, &mut hdr) else {
-            crate::println!("usb-ehci: device descriptor read failed (speed={})", speed);
-            return;
+            return false;
         };
         if n < 8 || hdr[1] != 0x01 {
             crate::println!("usb-ehci: no device descriptor (len={} type={:#x})", n, hdr.get(1).copied().unwrap_or(0));
-            return;
+            return false;
         }
         dev.mps = match hdr[7] {
             8 | 16 | 32 | 64 => hdr[7],
@@ -433,12 +465,12 @@ impl Ehci {
         let addr = self.next_addr.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         if addr == 0 || addr > 127 {
             crate::println!("usb-ehci: no free USB address");
-            return;
+            return false;
         }
         let set_addr = [0x00, 0x05, addr, 0x00, 0x00, 0x00, 0x00, 0x00];
         if self.control(&dev, &set_addr, false, &mut []).is_err() {
             crate::println!("usb-ehci: SET_ADDRESS failed");
-            return;
+            return false;
         }
         delay_ms(10);
         dev.addr = addr;
@@ -446,32 +478,32 @@ impl Ehci {
         let mut desc = [0u8; 18];
         let get_desc18 = [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x12, 0x00];
         if self.control(&dev, &get_desc18, true, &mut desc).is_err() {
-            crate::println!("usb-ehci: dev {}: full device descriptor read failed", addr);
-            return;
+            crate::println!("usb-ehci: dev {}: device descriptor read failed", addr);
+            return false;
         }
 
         let mut head = [0u8; 9];
         let get_cfg9 = [0x80, 0x06, 0x00, 0x02, 0x00, 0x00, 0x09, 0x00];
         if self.control(&dev, &get_cfg9, true, &mut head).is_err() {
             crate::println!("usb-ehci: dev {}: config descriptor read failed", addr);
-            return;
+            return false;
         }
         let total = u16::from_le_bytes([head[2], head[3]]) as usize;
         if total < 9 || total > MAX_CONFIG {
             crate::println!("usb-ehci: dev {}: bad config length {}", addr, total);
-            return;
+            return false;
         }
         let mut config = alloc::vec![0u8; total];
         let get_cfg = [0x80, 0x06, 0x00, 0x02, 0x00, 0x00, total as u8, (total >> 8) as u8];
         if self.control(&dev, &get_cfg, true, &mut config).is_err() {
             crate::println!("usb-ehci: dev {}: config descriptor read failed", addr);
-            return;
+            return false;
         }
         let cfg_value = config.get(5).copied().unwrap_or(1);
         let set_cfg = [0x00, 0x09, cfg_value, 0x00, 0x00, 0x00, 0x00, 0x00];
         if self.control(&dev, &set_cfg, false, &mut []).is_err() {
             crate::println!("usb-ehci: dev {}: SET_CONFIGURATION failed", addr);
-            return;
+            return false;
         }
         delay_ms(10);
 
@@ -490,9 +522,10 @@ impl Ehci {
         // Hub: configure its ports and enumerate what is behind them.
         if desc[4] == 0x09 && depth < MAX_HUB_DEPTH {
             self.probe_hub(&dev, depth + 1);
-            return;
+            return true;
         }
         self.attach_hid(&dev, vid, pid, &config);
+        true
     }
 
     /// Powers and resets the ports of a hub, then probes each child device.
@@ -649,7 +682,7 @@ impl Ehci {
                 0xA1, 0x01, 0x01, rid.unwrap_or(0), pipe.iface, 0x00,
                 len as u8, 0x00,
             ];
-            let got = match self.control(&pipe.dev, &setup, true, &mut buf[..len]) {
+            let got = match self.control_timed(&pipe.dev, &setup, true, &mut buf[..len], POLL_TIMEOUT_NS) {
                 Ok(n) => n,
                 // A device may hold an input report until there is new data,
                 // so an idle mouse is not a failing pipe.
@@ -696,36 +729,57 @@ impl Ehci {
             return;
         }
 
-        self.w32(reg, (status & !PORT_RWC | PORT_RESET) & !PORT_PE);
-        delay_ms(50);
-        self.w32(reg, (self.r32(reg) & !PORT_RWC) & !PORT_RESET);
-
-        // The port enables itself when the reset completes.
-        let deadline = crate::time::now() + RESET_TIMEOUT_NS;
-        let mut st = self.r32(reg);
-        while st & PORT_RESET != 0 && crate::time::now() < deadline {
-            delay_ms(1);
+        // A port reset is over when the controller clears PORT_RESET on its
+        // own. Writing the bit back to zero while the handshake still runs
+        // aborts it: a Cougar Point port then came up enabled at the wrong
+        // speed and every transfer on it halted. Wait for the hardware, force
+        // it only when it hangs, and reset again if the port stays disabled.
+        let mut st = 0;
+        for attempt in 1..=3 {
+            let cur = self.r32(reg);
+            self.w32(reg, (cur & !PORT_RWC | PORT_CSC | PORT_PEC) & !PORT_PE);
+            delay_ms(10);
+            let cur = self.r32(reg);
+            self.w32(reg, (cur & !(PORT_RWC | PORT_PE)) | PORT_RESET);
+            let mut waited = 0;
+            while self.r32(reg) & PORT_RESET != 0 {
+                if waited >= 60 {
+                    crate::println!("usb-ehci: port {}: reset bit stuck, forcing", index + 1);
+                    let v = self.r32(reg);
+                    self.w32(reg, v & !(PORT_RWC | PORT_RESET));
+                    break;
+                }
+                delay_ms(1);
+                waited += 1;
+            }
+            // The port reports itself enabled when the reset finishes; the
+            // speed bits lag that by a few frames.
+            delay_ms(10);
             st = self.r32(reg);
+            crate::println!(
+                "usb-ehci: port {} reset {}: portsc={:#010x} speed={} speed26={}",
+                index + 1, attempt, st, (st >> 10) & 3, (st >> 26) & 3
+            );
+            if st & PORT_PE != 0 { break }
         }
-        st = self.r32(reg);
         self.w32(reg, (st & !PORT_RWC) | PORT_CSC | PORT_PEC);
         if st & PORT_PE == 0 {
-            crate::println!(
-                "usb-ehci: port {} did not enable (portsc={:#010x} speed={})",
-                index + 1, st, (st >> 10) & 3
-            );
+            crate::println!("usb-ehci: port {} did not enable", index + 1);
             return;
         }
-        match (st >> 10) & 3 {
-            2 => self.probe(SPEED_HIGH, None, 0),
-            0 => self.probe(SPEED_FULL, None, 0),
-            _ => {
-                crate::println!(
-                    "usb-ehci: port {}: low-speed device on the root hub, no translator",
-                    index + 1
-                );
-            }
+        // Full/low-speed devices on this chipset hang off the rate matching
+        // hub, which enumerates as an ordinary high-speed hub, so a root port
+        // should read high speed. Some controllers (and QEMU) report the speed
+        // late or wrong: probe at high speed anyway instead of dropping the
+        // port, since a real full-speed device here is unreachable regardless.
+        let speed = (st >> 10) & 3;
+        if speed != 2 {
+            crate::println!(
+                "usb-ehci: port {}: portsc speed {} (expected high), probing anyway",
+                index + 1, speed
+            );
         }
+        self.probe(SPEED_HIGH, None, 0);
     }
 }
 
@@ -738,6 +792,7 @@ fn bios_handoff(dev: &Dev, hcc: u32, op: u64) {
         let cap = dev.r32(ext);
         if cap == 0 || cap == 0xffff_ffff { break }
         if cap as u8 == 1 {
+            crate::println!("usb-ehci: legacy cap at {:#x} = {:#010x}", ext, cap);
             // Legacy support capability: claim ownership if the BIOS has it.
             if cap & (1 << 16) != 0 {
                 dev.w8(ext + 3, 1); // HC OS owned semaphore
@@ -751,6 +806,10 @@ fn bios_handoff(dev: &Dev, hcc: u32, op: u64) {
                 handed = true;
             }
             dev.w32(ext + 4, 0); // legacy control/status: no SMIs
+            crate::println!(
+                "usb-ehci: legacy cap after handoff = {:#010x} (took={})",
+                dev.r32(ext), handed
+            );
         }
         ext = ((cap >> 8) & 0xff) as u16;
         guard += 1;
@@ -758,6 +817,7 @@ fn bios_handoff(dev: &Dev, hcc: u32, op: u64) {
     if handed {
         // Ports the BIOS powered may be left in a stale state.
         unsafe { core::ptr::write_volatile((op + CONFIGFLAG) as *mut u32, 0) };
+        crate::println!("usb-ehci: configflag cleared for the handoff");
     }
 }
 
@@ -812,8 +872,15 @@ fn init_controller(dev: &Dev) -> Option<Ehci> {
     };
     // Hand every port to this controller: the ports are not routed to
     // companions on this chipset, and the devices need EHCI + hub TT.
+    let ps_before = unsafe { core::ptr::read_volatile((op + PORTSC1) as *const u32) };
     unsafe { core::ptr::write_volatile((op + CONFIGFLAG) as *mut u32, FLAG_CF) };
     delay_ms(2);
+    let cf = unsafe { core::ptr::read_volatile((op + CONFIGFLAG) as *const u32) };
+    let ps_after = unsafe { core::ptr::read_volatile((op + PORTSC1) as *const u32) };
+    crate::println!(
+        "usb-ehci: configflag={:#x} port1 before={:#010x} after={:#010x}",
+        cf, ps_before, ps_after
+    );
     unsafe { core::ptr::write_volatile((op + USBCMD) as *mut u32, CMD_RUN | CMD_ASE) };
     delay_ms(5);
     let sts = unsafe { core::ptr::read_volatile((op + USBSTS) as *const u32) };
