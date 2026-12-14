@@ -1,4 +1,5 @@
 //! USB Core: enumeration, descriptor parsing, `/sys/bus/usb/devices/*` & `/dev/bus/usb/*` (for `lsusb`).
+pub mod ehci;
 pub mod hid;
 pub mod hid_parse;
 pub mod msc;
@@ -14,8 +15,43 @@ use alloc::vec::Vec;
 use core::any::Any;
 use crate::errno::*;
 use crate::fs::{self, dev::mkdev, File, Inode, IoBuf, IoSrc, Stat, S_IFCHR, S_IFDIR, S_IFREG};
+use crate::mm::{frame, p2v, PAGE_SIZE};
 use crate::sync::SpinLock;
 use xhci::Xhci;
+
+/// EHCI/UHCI descriptors are addressed with 32-bit pointers, so their DMA
+/// pages must live below the 4 GiB line.
+pub(crate) const DMA_MAX_PFN: usize = 1024 * 1024;
+
+/// A bump allocator over one zeroed DMA page below the 4 GiB line.
+pub(crate) struct Pool {
+    /// Page frame number of the backing page.
+    pfn: usize,
+    /// Physical address of the backing page.
+    pa: u64,
+    /// Bytes already handed out.
+    used: usize,
+}
+
+impl Pool {
+    pub(crate) fn new() -> Option<Pool> {
+        let pfn = frame::alloc_pages_in_range(0, 0, DMA_MAX_PFN)?;
+        crate::mm::with_page_bytes_mut(pfn, |p| p.fill(0));
+        Some(Pool { pfn, pa: (pfn as u64) << 12, used: 0 })
+    }
+
+    /// Reserves `size` bytes at `align`-byte alignment; returns (physical, virtual).
+    pub(crate) fn alloc(&mut self, size: usize, align: usize) -> Option<(u32, u64)> {
+        let off = (self.used + align - 1) & !(align - 1);
+        if off + size > PAGE_SIZE { return None; }
+        self.used = off + size;
+        let pa = self.pa + off as u64;
+        Some((pa as u32, p2v(pa)))
+    }
+
+    /// Rewinds the bump pointer. Only safe while nothing from the pool is live.
+    pub(crate) fn reset(&mut self) { self.used = 0; }
+}
 
 struct UsbDevNode {
     busnum: u8,

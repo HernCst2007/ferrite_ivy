@@ -240,6 +240,8 @@ fn on_hid_report(key: u32, data: &[u8]) {
 pub(crate) const HID_TRANSPORT_XHCI: u32 = 1;
 /// Base of the UHCI transport ids; each controller adds its own index.
 pub(crate) const HID_TRANSPORT_UHCI: u32 = 2;
+/// Base of the EHCI transport ids; each controller adds its own index.
+pub(crate) const HID_TRANSPORT_EHCI: u32 = 100;
 
 /// Builds the HID instance key: (transport << 16) | (device << 8) | endpoint.
 pub(crate) fn hid_key(transport: u32, dev: u8, ep: u8) -> u32 {

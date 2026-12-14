@@ -225,6 +225,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     console::start_tx_kthread();
     usb::start_async_probe();
     usb::uhci::init();
+    usb::ehci::init();
 
     let init_path: &[u8] = if let Some(p) = bi.cmdline.split(' ').find_map(|a| a.strip_prefix("init=")) {
         p.as_bytes()

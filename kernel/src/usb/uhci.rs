@@ -9,9 +9,10 @@ use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use super::hid;
-use super::hid_parse::{parse_mouse_report_desc, MouseLayout};
+use super::hid_parse::{parse_hid_interfaces, parse_mouse_report_desc, HidInterface, MouseLayout};
+use super::{ehci::EHCI_PROGIF, DMA_MAX_PFN, Pool};
 use crate::arch::cpu::{inw, outb, outl, outw};
-use crate::mm::{frame, p2v, PAGE_SIZE};
+use crate::mm::{frame, p2v};
 use crate::pci::Dev;
 use crate::sync::SpinLock;
 
@@ -38,7 +39,7 @@ const PORTSC_LSDA: u16 = 0x0100;
 const PORTSC_PR: u16 = 0x0200;
 
 /// USBSTS bit: host controller halted.
-const USBSTS_HCH: u16 = 0x0004;
+const USBSTS_HCH: u16 = 0x0020;
 
 /// Frame list entries (one 1 ms frame each).
 const FRAMES: usize = 1024;
@@ -67,10 +68,6 @@ const PID_SETUP: u8 = 0x2d;
 const PID_IN: u8 = 0x69;
 const PID_OUT: u8 = 0xe1;
 
-/// UHCI descriptors and DMA buffers are addressed with 32-bit pointers, so
-/// they must live below the 4 GiB line.
-const DMA_MAX_PFN: usize = 1024 * 1024;
-
 /// Maximum number of data TDs in one control transfer (8 byte low-speed packets).
 const MAX_CTRL_DATA_TDS: usize = 64;
 
@@ -96,52 +93,6 @@ struct Td {
 struct Qh {
     link: u32,
     element: u32,
-}
-
-/// A bump allocator over one DMA page.
-struct Pool {
-    /// Page frame number of the backing page.
-    pfn: usize,
-    /// Physical address of the backing page.
-    pa: u64,
-    /// Bytes already handed out.
-    used: usize,
-}
-
-impl Pool {
-    fn new() -> Option<Pool> {
-        let pfn = frame::alloc_pages_in_range(0, 0, DMA_MAX_PFN)?;
-        crate::mm::with_page_bytes_mut(pfn, |p| p.fill(0));
-        Some(Pool { pfn, pa: (pfn as u64) << 12, used: 0 })
-    }
-
-    /// Reserves `size` bytes at `align`-byte alignment; returns (physical, virtual).
-    fn alloc(&mut self, size: usize, align: usize) -> Option<(u32, u64)> {
-        let off = (self.used + align - 1) & !(align - 1);
-        if off + size > PAGE_SIZE { return None; }
-        self.used = off + size;
-        let pa = self.pa + off as u64;
-        Some((pa as u32, p2v(pa)))
-    }
-
-    /// Rewinds the bump pointer. Only safe while nothing from the pool is live.
-    fn reset(&mut self) { self.used = 0; }
-}
-
-/// A HID interface found in a configuration descriptor.
-struct HidInterface {
-    /// Interface number.
-    number: u8,
-    /// Interface subclass (1 = boot device).
-    subclass: u8,
-    /// Interface protocol (1 = keyboard, 2 = mouse).
-    protocol: u8,
-    /// Interrupt IN endpoint number (0 = none).
-    ep: u8,
-    /// Endpoint max packet size.
-    max_pkt: u16,
-    /// HID report descriptor length (0 = unknown).
-    rdesc_len: u16,
 }
 
 /// A scheduled interrupt IN endpoint.
@@ -274,55 +225,6 @@ fn actlen(status: u32) -> usize {
 fn delay_ms(ms: u64) {
     let end = crate::time::now() + ms * 1_000_000;
     while crate::time::now() < end { core::hint::spin_loop(); }
-}
-
-/// Parses the HID interfaces (and their interrupt IN endpoints) of a
-/// configuration descriptor.
-fn parse_hid_interfaces(config: &[u8]) -> Vec<HidInterface> {
-    let mut out = Vec::new();
-    let mut cur: Option<HidInterface> = None;
-    let mut i = 0usize;
-    while i + 1 < config.len() {
-        let len = config[i] as usize;
-        if len < 2 || i + len > config.len() { break; }
-        match config[i + 1] {
-            // Interface descriptor
-            0x04 => {
-                if let Some(iface) = cur.take() { out.push(iface); }
-                if len >= 9 && config[i + 5] == 0x03 {
-                    cur = Some(HidInterface {
-                        number: config[i + 2],
-                        subclass: config[i + 6],
-                        protocol: config[i + 7],
-                        ep: 0,
-                        max_pkt: 0,
-                        rdesc_len: 0,
-                    });
-                }
-            }
-            // HID descriptor: report descriptor length
-            0x21 => {
-                if let Some(iface) = cur.as_mut() {
-                    if len >= 9 && config[i + 6] == 0x22 {
-                        iface.rdesc_len = u16::from_le_bytes([config[i + 7], config[i + 8]]);
-                    }
-                }
-            }
-            // Endpoint descriptor
-            0x05 => {
-                if let Some(iface) = cur.as_mut() {
-                    if len >= 7 && config[i + 2] & 0x80 != 0 && config[i + 3] & 3 == 3 {
-                        iface.ep = config[i + 2] & 0x0f;
-                        iface.max_pkt = u16::from_le_bytes([config[i + 4], config[i + 5]]);
-                    }
-                }
-            }
-            _ => {}
-        }
-        i += len;
-    }
-    if let Some(iface) = cur.take() { out.push(iface); }
-    out
 }
 
 /// Re-arms an interrupt pipe transfer descriptor.
@@ -781,19 +683,11 @@ fn td_link(pa: u32, link: u32) {
 
 /// PCI class code of the USB host controllers: class 0x0c, subclass 0x03.
 const USB_HC_CLASS: u32 = 0x0c0300;
-/// Programming interface of the EHCI controller (the ICH9/ICH10 report 0x0c0320).
-const EHCI_PROGIF: u32 = 0x20;
-
 /// True for a UHCI 1.0/1.1 controller (class 0x0c0300).
 fn is_uhci(dev: &Dev) -> bool {
     // dev.class is the standard 24-bit PCI class code:
     // (class << 16) | (subclass << 8) | programming interface.
     dev.class & 0xffff00 == USB_HC_CLASS && dev.class & 0xff != EHCI_PROGIF
-}
-
-/// True for an EHCI 2.0 controller (class 0x0c0320).
-fn is_ehci(dev: &Dev) -> bool {
-    dev.class & 0xffff00 == USB_HC_CLASS && dev.class & 0xff == EHCI_PROGIF
 }
 
 /// Finds the controller's I/O base. UHCI's PORTSC1 always reads back with the
@@ -807,43 +701,6 @@ fn find_io_base(dev: &Dev) -> Option<(usize, u16)> {
         return Some((i, io));
     }
     None
-}
-
-/// Stops an EHCI 2.0 controller so its UHCI companion owns the ports.
-///
-/// The EHCI operational registers start at BAR0 + CAPLENGTH: USBCMD at
-/// op + 0x00, USBSTS at op + 0x04 and PORTSC1 at op + 0x44 (bit 13 marks a
-/// port owned by the UHCI companion).
-fn stop_ehci(dev: &Dev) {
-    let Some(bar) = dev.bars.iter().position(|b| b.mmio && b.addr != 0 && b.size != 0) else {
-        crate::println!("usb-ehci: ctl {}: no MMIO window", dev.name());
-        return;
-    };
-    let len = dev.bars[bar].size.clamp(0x1000, 0x20000);
-    let cap = dev.map_bar(bar, 0, len);
-    let cap_len = unsafe { core::ptr::read_volatile(cap as *const u8) } as u64;
-    let op = cap + cap_len;
-    // USBCMD = 0 clears RUN/STOP and the schedule enables.
-    unsafe { core::ptr::write_volatile(op as *mut u32, 0) };
-    // Wait for "host controller halted" (USBSTS bit 12).
-    let deadline = crate::time::now() + 100_000_000;
-    loop {
-        let sts = unsafe { core::ptr::read_volatile((op + 0x04) as *const u32) };
-        if sts & (1 << 12) != 0 { break }
-        if crate::time::now() >= deadline { break }
-        core::hint::spin_loop();
-    }
-    // Which ports the UHCI companion owns (PORTSC bit 13)?
-    let n_ports = (unsafe { core::ptr::read_volatile((cap + 0x04) as *const u32) } & 0xf) as usize;
-    let mut companion = 0u32;
-    for i in 0..n_ports.min(4) {
-        let ps = unsafe { core::ptr::read_volatile((op + 0x44 + 4 * i as u64) as *const u32) };
-        if ps & 0x2000 != 0 { companion |= 1 << i; }
-    }
-    crate::println!(
-        "usb-ehci: ctl {} stopped (UHCI companion ports={:#x})",
-        dev.name(), companion
-    );
 }
 
 /// Counts the root hub ports. PORTSC1..PORTSC4 hold one port each; the
@@ -939,10 +796,6 @@ fn poll_loop() {
 
 /// Detects, initializes and starts every UHCI controller on the bus.
 pub fn init() {
-    // The EHCI must not keep the ports: the UHCI companion drives them.
-    for dev in crate::pci::devices() {
-        if is_ehci(dev) { stop_ehci(dev); }
-    }
     for dev in crate::pci::devices() {
         if !is_uhci(dev) { continue }
         // I/O space (bit 0) + bus master (bit 2): pci::Dev::enable() only turns

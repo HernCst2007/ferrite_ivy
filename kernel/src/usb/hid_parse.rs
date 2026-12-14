@@ -282,3 +282,68 @@ pub fn parse_mouse_report_desc(desc: &[u8]) -> Option<MouseLayout> {
     }
     None
 }
+
+/// A HID interface found in a USB configuration descriptor.
+pub(crate) struct HidInterface {
+    /// Interface number.
+    pub(crate) number: u8,
+    /// Interface subclass (1 = boot device).
+    pub(crate) subclass: u8,
+    /// Interface protocol (1 = keyboard, 2 = mouse).
+    pub(crate) protocol: u8,
+    /// Interrupt IN endpoint number (0 = none).
+    pub(crate) ep: u8,
+    /// Endpoint max packet size.
+    pub(crate) max_pkt: u16,
+    /// HID report descriptor length (0 = unknown).
+    pub(crate) rdesc_len: u16,
+}
+
+/// Parses the HID interfaces (and their interrupt IN endpoints) of a
+/// configuration descriptor.
+pub(crate) fn parse_hid_interfaces(config: &[u8]) -> Vec<HidInterface> {
+    let mut out = Vec::new();
+    let mut cur: Option<HidInterface> = None;
+    let mut i = 0usize;
+    while i + 1 < config.len() {
+        let len = config[i] as usize;
+        if len < 2 || i + len > config.len() { break; }
+        match config[i + 1] {
+            // Interface descriptor
+            0x04 => {
+                if let Some(iface) = cur.take() { out.push(iface); }
+                if len >= 9 && config[i + 5] == 0x03 {
+                    cur = Some(HidInterface {
+                        number: config[i + 2],
+                        subclass: config[i + 6],
+                        protocol: config[i + 7],
+                        ep: 0,
+                        max_pkt: 0,
+                        rdesc_len: 0,
+                    });
+                }
+            }
+            // HID descriptor: report descriptor length
+            0x21 => {
+                if let Some(iface) = cur.as_mut() {
+                    if len >= 9 && config[i + 6] == 0x22 {
+                        iface.rdesc_len = u16::from_le_bytes([config[i + 7], config[i + 8]]);
+                    }
+                }
+            }
+            // Endpoint descriptor
+            0x05 => {
+                if let Some(iface) = cur.as_mut() {
+                    if len >= 7 && config[i + 2] & 0x80 != 0 && config[i + 3] & 3 == 3 {
+                        iface.ep = config[i + 2] & 0x0f;
+                        iface.max_pkt = u16::from_le_bytes([config[i + 4], config[i + 5]]);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += len;
+    }
+    if let Some(iface) = cur.take() { out.push(iface); }
+    out
+}
