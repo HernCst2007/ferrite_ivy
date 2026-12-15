@@ -433,14 +433,8 @@ impl Inode for NetDevFile {
 /// never under `NET.lock()`). Skips silently if `/etc/resolv.conf` is a symlink
 /// (e.g. pointing to `/proc/net/pnp`) or `/etc` is read-only.
 pub fn sync_resolv_conf() {
-    let mut dns: Vec<Ipv4Address> = PNP.lock().dns.clone();
-    if dns.is_empty() {
-        // DHCP lease sem option 6: cai no gateway, depois em DNS publico.
-        let g = PNP.lock().gateway;
-        if let Some(gw) = g { dns.push(gw); }
-        else { dns.push(Ipv4Address::new(1, 1, 1, 1)); dns.push(Ipv4Address::new(8, 8, 8, 8)); }
-        crate::println!("inet: no DNS from DHCP, using fallback {:?}", dns);
-    }
+    let dns: Vec<Ipv4Address> = PNP.lock().dns.clone();
+    if dns.is_empty() { return; }
     let mut text = alloc::string::String::new();
     for d in &dns {
         text.push_str(&alloc::format!("nameserver {}\n", d));
@@ -577,7 +571,14 @@ fn poll_locked(n: &mut Net, net_tok: &mut crate::sync::lock_order::LockToken<cra
                     } else {
                         crate::println!("inet: WARNING: DHCP lease has no router option; off-subnet DNS will fail");
                     }
-                    let dns_list: Vec<Ipv4Address> = cfg.dns_servers.iter().copied().collect();
+                    let mut dns_list: Vec<Ipv4Address> = cfg.dns_servers.iter().copied().collect();
+                    if dns_list.is_empty() {
+                        // DHCP sem option 6: gateway primeiro (on-subnet), depois publico.
+                        if let Some(gw) = cfg.router { dns_list.push(gw); }
+                        dns_list.push(Ipv4Address::new(1, 1, 1, 1));
+                        if cfg.router.is_none() { dns_list.push(Ipv4Address::new(8, 8, 8, 8)); }
+                        crate::println!("inet: no DNS from DHCP lease, using fallback {:?}", dns_list);
+                    }
                     crate::println!(
                         "inet: dhcp configured {} gw {:?} dns {:?}",
                         cfg.address, cfg.router, dns_list
@@ -708,6 +709,12 @@ pub fn init(cmdline: &str) {
             p.dns.push(Ipv4Address::new(10, 0, 2, 3));
             p.seq += 1;
             RESOLV_DIRTY.store(true, Ordering::Release);
+        } else {
+            // estatico em HW real sem dns=: gateway, depois publico.
+            p.dns.push(gw.unwrap_or(Ipv4Address::new(1, 1, 1, 1)));
+            p.dns.push(Ipv4Address::new(8, 8, 8, 8));
+            p.seq += 1;
+            RESOLV_DIRTY.store(true, Ordering::Release);
         }
         drop(p);
         crate::println!("inet: {}/{} gw {:?}, lo 127.0.0.1/8", addr, prefix, gw);
@@ -738,16 +745,19 @@ pub fn init(cmdline: &str) {
         poll_locked(&mut net, &mut init_tok);
     }
     {
-        let p = PNP.lock();
+        let (proto, gw, dns_count, dns_snap) = {
+            let p = PNP.lock();
+            (p.proto, p.gateway, p.dns.len(), p.dns.clone())
+        };
         let resolv = match crate::fs::resolve_inode(None, b"/etc", true) {
             Ok(etc) => match etc.lookup(b"resolv.conf") {
-                Ok(i) if i.kind() == crate::fs::S_IFLNK => "symlink",
-                Ok(_) => "present",
+                Ok(i) if i.kind() == crate::fs::S_IFLNK => "symlink->pnp",
+                Ok(_) => "file",
                 Err(_) => "missing",
             },
             Err(_) => "no-etc",
         };
-        crate::println!("inet: state proto={} gw={:?} dns={:?} resolv={}", p.proto, p.gateway, p.dns, resolv);
+        crate::println!("inet: state proto={} gw={:?} dns_count={} pnp_dns={:?} resolv={}", proto, gw, dns_count, dns_snap, resolv);
     }
     let mut tok = crate::sync::lock_order::LockToken::unlocked();
     *NET.lock(&mut tok).0 = Some(net);
