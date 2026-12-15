@@ -1,8 +1,9 @@
 //! PS/2 (i8042) controller: keyboard scancodes into the console TTY line
 //! discipline, mouse packets into evdev (see `mouse_irq`).
 //!
-//! The controller is translated to scan code set 1 (config bit 6), so the
-//! tables below are US layout set 1.
+//! The controller is translated to scan code set 1 (config bit 6). Printable
+//! keys are decoded through `crate::kbd` (US or ABNT2, see `ferrite.kbd=`),
+//! the same table the USB HID driver uses.
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
@@ -16,6 +17,7 @@ const MOD_SHIFT: u8 = 1;
 const MOD_CTRL: u8 = 2;
 const MOD_ALT: u8 = 4;
 const MOD_CAPS: u8 = 8;
+const MOD_ALTGR: u8 = 16;
 
 static MODS: AtomicU8 = AtomicU8::new(0);
 static EXT: AtomicBool = AtomicBool::new(false);
@@ -108,35 +110,6 @@ fn drain() {
     }
 }
 
-/// Unshifted US set-1 characters, indexed by make code (0x00..=0x39).
-static ASCII: [u8; 0x3A] = {
-    let mut t = [0u8; 0x3A];
-    t[0x02] = b'1'; t[0x03] = b'2'; t[0x04] = b'3'; t[0x05] = b'4'; t[0x06] = b'5';
-    t[0x07] = b'6'; t[0x08] = b'7'; t[0x09] = b'8'; t[0x0A] = b'9'; t[0x0B] = b'0';
-    t[0x0C] = b'-'; t[0x0D] = b'='; t[0x0E] = 0x08; t[0x0F] = b'\t';
-    t[0x10] = b'q'; t[0x11] = b'w'; t[0x12] = b'e'; t[0x13] = b'r'; t[0x14] = b't';
-    t[0x15] = b'y'; t[0x16] = b'u'; t[0x17] = b'i'; t[0x18] = b'o'; t[0x19] = b'p';
-    t[0x1A] = b'['; t[0x1B] = b']'; t[0x1C] = b'\n';
-    t[0x1E] = b'a'; t[0x1F] = b's'; t[0x20] = b'd'; t[0x21] = b'f'; t[0x22] = b'g';
-    t[0x23] = b'h'; t[0x24] = b'j'; t[0x25] = b'k'; t[0x26] = b'l'; t[0x27] = b';';
-    t[0x28] = b'\''; t[0x29] = b'`'; t[0x2B] = b'\\';
-    t[0x2C] = b'z'; t[0x2D] = b'x'; t[0x2E] = b'c'; t[0x2F] = b'v'; t[0x30] = b'b';
-    t[0x31] = b'n'; t[0x32] = b'm'; t[0x33] = b','; t[0x34] = b'.'; t[0x35] = b'/';
-    t[0x39] = b' ';
-    t
-};
-
-/// Shifted variants for the keys where they differ from `ASCII`.
-static SHIFTED: [u8; 0x3A] = {
-    let mut t = [0u8; 0x3A];
-    t[0x02] = b'!'; t[0x03] = b'@'; t[0x04] = b'#'; t[0x05] = b'$'; t[0x06] = b'%';
-    t[0x07] = b'^'; t[0x08] = b'&'; t[0x09] = b'*'; t[0x0A] = b'('; t[0x0B] = b')';
-    t[0x0C] = b'_'; t[0x0D] = b'+';
-    t[0x1A] = b'{'; t[0x1B] = b'}'; t[0x27] = b':'; t[0x28] = b'"'; t[0x29] = b'~';
-    t[0x2B] = b'|'; t[0x33] = b'<'; t[0x34] = b'>'; t[0x35] = b'?';
-    t
-};
-
 fn key_byte(b: u8) {
     if b == 0xE0 {
         EXT.store(true, Ordering::Relaxed);
@@ -159,9 +132,22 @@ fn key_byte(b: u8) {
         return;
     }
     if ext {
-        // Keypad Enter arrives as E0 1C; arrows/Delete are ignored so they cannot
-        // turn into stray characters in the line discipline.
-        if code == 0x1C { crate::tty::console_feed_bytes(b"\n"); }
+        // Keypad Enter arrives as E0 1C; the arrow cluster has no ASCII, so it
+        // becomes the VT escape sequence the shell line editor reads.
+        match code {
+            0x38 => {
+                // Right Alt: AltGr for the ABNT2 third level (ignored by US).
+                if make { MODS.fetch_or(MOD_ALTGR, Ordering::Relaxed); }
+                else { MODS.fetch_and(!MOD_ALTGR, Ordering::Relaxed); }
+            }
+            0x1C => crate::tty::console_feed_bytes(b"\n"),
+            0x48 => crate::tty::console_feed_bytes(b"\x1b[A"),
+            0x50 => crate::tty::console_feed_bytes(b"\x1b[B"),
+            0x4B => crate::tty::console_feed_bytes(b"\x1b[D"),
+            0x4D => crate::tty::console_feed_bytes(b"\x1b[C"),
+            0x53 => crate::tty::console_feed_bytes(b"\x1b[3~"),
+            _ => {}
+        }
         return;
     }
     match code {
@@ -171,14 +157,18 @@ fn key_byte(b: u8) {
         _ => {}
     }
     let mods = MODS.load(Ordering::Relaxed);
-    let idx = code as usize;
-    if idx >= ASCII.len() { return }
-    let mut c = if mods & MOD_SHIFT != 0 { SHIFTED[idx] } else { 0 };
-    if c == 0 { c = ASCII[idx]; }
-    if c == 0 { return }
-    if c.is_ascii_lowercase() && (mods & MOD_CAPS != 0) == (mods & MOD_SHIFT == 0) {
-        c = c.to_ascii_uppercase();
+    let shift = mods & MOD_SHIFT != 0;
+    let caps = mods & MOD_CAPS != 0;
+    // Control keys keep their legacy bytes.
+    match code {
+        0x0E => { crate::tty::console_feed_bytes(&[0x08]); return; }
+        0x0F => { crate::tty::console_feed_bytes(b"\t"); return; }
+        0x1C => { crate::tty::console_feed_bytes(b"\n"); return; }
+        _ => {}
     }
+    let Some(kc) = crate::kbd::ps2_keycode(code) else { return };
+    let altgr = mods & MOD_ALTGR != 0;
+    let Some(mut c) = crate::kbd::printable(crate::kbd::layout(), kc, shift, caps, altgr) else { return };
     if mods & MOD_CTRL != 0 && c.is_ascii_lowercase() {
         c &= 0x1f;
     }

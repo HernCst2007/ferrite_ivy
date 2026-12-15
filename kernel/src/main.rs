@@ -19,6 +19,7 @@ mod fs;
 mod hwmon;
 mod input;
 mod irq;
+mod kbd;
 mod kexec;
 mod klog;
 mod mm;
@@ -152,6 +153,19 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     // root filesystem: tmpfs + initramfs
     let root = fs::tmpfs::TmpDir::new_root();
     fs::set_root(root.clone());
+    // User filesystem skeleton. It must exist before the network comes up: the
+    // DHCP client writes /etc/resolv.conf, and without /etc the name server is
+    // lost (the shell can still create the tree later, but not the file).
+    for d in [&b"etc"[..], b"var", b"var/tmp", b"var/log", b"opt", b"mnt", b"media", b"srv", b"root"] {
+        let _ = root.create(d, fs::S_IFDIR | 0o755, 0);
+    }
+    if let Ok(home) = root.create(b"home", fs::S_IFDIR | 0o755, 0) {
+        if let Ok(user) = home.create(b"user", fs::S_IFDIR | 0o755, 0) {
+            for d in [&b"Downloads"[..], b"Documents", b"Desktop", b"Pictures", b"Music", b"Videos", b"Templates", b"Public", b".config"] {
+                let _ = user.create(d, fs::S_IFDIR | 0o755, 0);
+            }
+        }
+    }
     let devdir = fs::tmpfs::TmpDir::new_root();
     fs::dev::init(&devdir);
     console::port80(0x40);
@@ -166,6 +180,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     nv_rs::probe();
     klog::stage(2, 5, "STORAGE, USB, NETWORK & AUDIO");
     nvme::init();
+    kbd::init(bi.cmdline);
     arch::ps2::init();
     usb::init();
     inet::init(bi.cmdline);

@@ -17,24 +17,9 @@ use super::hid_parse::{extract_bit, extract_bits, parse_mouse_report_desc, Mouse
 use super::xhci::{Xhci, EP_INTR_IN};
 
 /// USB HID Usage Page 0x07 (Keyboard/Keypad) -> Linux `KEY_*` scancode table.
-pub(crate) static HID_TO_KEY: [u16; 128] = [
-    0,   0,   0,   0,   30,  48,  46,  32,  // 0x00..0x07: -, -, -, -, A, B, C, D
-    18,  33,  34,  35,  23,  36,  37,  38,  // 0x08..0x0F: E, F, G, H, I, J, K, L
-    50,  49,  24,  25,  16,  19,  31,  20,  // 0x10..0x17: M, N, O, P, Q, R, S, T
-    22,  47,  17,  45,  21,  44,  2,   3,   // 0x18..0x1F: U, V, W, X, Y, Z, 1, 2
-    4,   5,   6,   7,   8,   9,   10,  11,  // 0x20..0x27: 3, 4, 5, 6, 7, 8, 9, 0
-    28,  1,   14,  15,  57,  12,  13,  26,  // 0x28..0x2F: ENTER, ESC, BKSP, TAB, SPACE, -, =, [
-    27,  43,  43,  39,  40,  41,  51,  52,  // 0x30..0x37: ], \, #, ;, ', `, ,, .
-    53,  58,  59,  60,  61,  62,  63,  64,  // 0x38..0x3F: /, CAPS, F1..F6
-    65,  66,  67,  68,  87,  88,  99,  70,  // 0x40..0x47: F7..F12, SYSRQ, SCROLLLOCK
-    119, 110, 102, 104, 111, 107, 109, 106, // 0x48..0x4F: PAUSE, INS, HOME, PGUP, DEL, END, PGDN, RIGHT
-    105, 108, 103, 69,  98,  55,  74,  78,  // 0x50..0x57: LEFT, DOWN, UP, NUMLOCK, KP/, KP*, KP-, KP+
-    96,  79,  80,  81,  75,  76,  77,  71,  // 0x58..0x5F: KPENTER, KP1..KP7
-    72,  73,  82,  83,  86,  127, 116, 117, // 0x60..0x67: KP8, KP9, KP0, KP., 102ND, COMPOSE, POWER, KP=
-    183, 184, 185, 186, 187, 188, 189, 190, // 0x68..0x6F: F13..F20
-    191, 192, 193, 194, 0,   0,   0,   0,   // 0x70..0x77
-    0,   0,   0,   0,   0,   0,   0,   0,   // 0x78..0x7F
-];
+/// Lives in `kbd.rs` so the PS/2 driver, the HID driver and the host tests
+/// share one physical-key mapping (includes 0x87 -> ABNT2 "/ ?" key).
+pub(crate) use crate::kbd::HID_TO_KEY;
 
 /// HID modifier byte bit -> Linux `KEY_*` (LCtrl, LShift, LAlt, LMeta, RCtrl, RShift, RAlt, RMeta).
 pub(crate) static MOD_KEYS: [u16; 8] = [29, 42, 56, 125, 97, 54, 100, 126];
@@ -96,42 +81,48 @@ pub(crate) fn hid_to_vt_bytes(usage: u8, mods: u8, caps: bool, out: &mut [u8; 8]
         return n;
     }
 
-    // Printable US QWERTY characters
-    let ch: Option<u8> = match usage {
-        0x04..=0x1d => {
-            let base = b'a' + (usage - 0x04);
-            if ctrl { Some(usage - 0x03) } // Ctrl-A=1 .. Ctrl-Z=26 (Ctrl-C=3 -> SIGINT!)
-            else if shift ^ caps { Some(base - 32) }
-            else { Some(base) }
+    // Printable characters come from the shared layout table (kbd.rs), keyed by
+    // Linux keycode, so PS/2 and HID emit the same byte for the same key.
+    let layout = crate::kbd::layout();
+    let kc = if (usage as usize) < HID_TO_KEY.len() { HID_TO_KEY[usage as usize] } else { 0 };
+    let altgr = (mods & 0x40) != 0; // RAlt acts as AltGr (ABNT2 third level)
+
+    // Legacy US control codes, kept byte-for-byte (Ctrl+Space/-/[/]/\\).
+    let legacy_ctrl: Option<u8> = if layout == crate::kbd::Layout::Us && ctrl {
+        match kc {
+            57 => Some(0u8),
+            12 => Some(0x1f),
+            26 => Some(0x1b),
+            27 => Some(0x1d),
+            43 => Some(0x1c),
+            _ => None,
         }
-        0x1e..=0x27 => {
-            const UNSH: [u8; 10] = *b"1234567890";
-            const SHFT: [u8; 10] = *b"!@#$%^&*()";
-            let i = (usage - 0x1e) as usize;
-            Some(if shift { SHFT[i] } else { UNSH[i] })
+    } else {
+        None
+    };
+
+    let ch: Option<u8> = if ctrl && (0x04..=0x1d).contains(&usage) {
+        Some(usage - 0x03) // Ctrl-A=1 .. Ctrl-Z=26 (Ctrl-C=3 -> SIGINT!)
+    } else if let Some(c) = legacy_ctrl {
+        Some(c)
+    } else if let Some(c) = crate::kbd::printable(layout, kc, shift, caps, altgr) {
+        Some(c)
+    } else {
+        // Keypad keys keep their fixed US bytes in both layouts.
+        match usage {
+            0x54 => Some(b'/'),
+            0x55 => Some(b'*'),
+            0x56 => Some(b'-'),
+            0x57 => Some(b'+'),
+            0x59..=0x61 => Some(b'1' + (usage - 0x59)),
+            0x62 => Some(b'0'),
+            0x63 => Some(b'.'),
+            _ => None,
         }
-        0x2c => Some(if ctrl { 0 } else { b' ' }), // Space
-        0x2d => Some(if ctrl { 0x1f } else if shift { b'_' } else { b'-' }),
-        0x2e => Some(if shift { b'+' } else { b'=' }),
-        0x2f => Some(if ctrl { 0x1b } else if shift { b'{' } else { b'[' }),
-        0x30 => Some(if ctrl { 0x1d } else if shift { b'}' } else { b']' }),
-        0x31 | 0x32 => Some(if ctrl { 0x1c } else if shift { b'|' } else { b'\\' }),
-        0x33 => Some(if shift { b':' } else { b';' }),
-        0x34 => Some(if shift { b'"' } else { b'\'' }),
-        0x35 => Some(if shift { b'~' } else { b'`' }),
-        0x36 => Some(if shift { b'<' } else { b',' }),
-        0x37 => Some(if shift { b'>' } else { b'.' }),
-        0x38 => Some(if shift { b'?' } else { b'/' }),
-        0x54 => Some(b'/'),
-        0x55 => Some(b'*'),
-        0x56 => Some(b'-'),
-        0x57 => Some(b'+'),
-        0x59..=0x61 => Some(b'1' + (usage - 0x59)),
-        0x62 => Some(b'0'),
-        0x63 => Some(b'.'),
-        _ => None,
     };
     let Some(c) = ch else { return 0 };
+    // RAlt is AltGr in ABNT2, never an ESC prefix there (PS/2 ignores Alt too).
+    let alt = alt && !(layout == crate::kbd::Layout::Abnt2 && altgr);
     if alt {
         out[0] = 0x1b;
         out[1] = c;
