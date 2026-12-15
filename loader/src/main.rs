@@ -183,6 +183,13 @@ fn prepare() -> Result<Prepared, String> {
         }
         None => println!("ferrite-loader: warning: no usable GOP framebuffer, no efifb= passed"),
     }
+    // Garantir ip=dhcp salvo se o usuario pediu ip= explicito (estatico ou off).
+    let has_ip = cmdline.split_ascii_whitespace().any(|a| a.starts_with("ip="));
+    if !has_ip {
+        if !cmdline.is_empty() { cmdline.push(' '); }
+        cmdline.push_str("ip=dhcp");
+        println!("ferrite-loader: no ip= option found, appending 'ip=dhcp'");
+    }
     if cmdline.len() > CMDLINE_MAX { return Err(alloc::format!("cmdline is {} bytes, max {CMDLINE_MAX}", cmdline.len())) }
     println!("ferrite-loader: cmdline '{}'", cmdline);
 
