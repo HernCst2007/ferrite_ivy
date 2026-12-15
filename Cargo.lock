@@ -61,6 +61,7 @@ dependencies = [
 name = "ferrite"
 version = "0.1.0"
 dependencies = [
+ "lz4_flex",
  "miniz_oxide",
  "ruzstd",
  "smoltcp",
@@ -84,6 +85,10 @@ dependencies = [
  "hash32",
  "stable_deref_trait",
 ]
+
+[[package]]
+name = "lz4_flex"
+version = "0.11.5"
 
 [[package]]
 name = "managed"

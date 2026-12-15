@@ -230,7 +230,7 @@ impl Mm {
     /// CPUs currently running this `Mm`. Caller must have IRQs enabled (never hold
     /// an IRQ-disabling `SpinLock`).
     #[inline]
-    pub(super) fn shootdown_others(&self, start: u64, end: u64) {
+    pub(crate) fn shootdown_others(&self, start: u64, end: u64) {
         if smp::online_cpus() <= 1 { return }
         let new_gen = self.tlb_gen.fetch_add(1, Ordering::SeqCst) + 1;
         // Update this CPU's PCID gen cache so switching back won't spuriously flush.

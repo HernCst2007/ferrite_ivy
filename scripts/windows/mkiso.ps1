@@ -7,7 +7,7 @@ param(
     [string]$Kernel = "target\x86_64-unknown-none\release\ferrite",
     [string]$Initrd = "build\initramfs.cpio",
     [string]$Loader = "loader\target\x86_64-unknown-uefi\release\ferrite-loader.efi",
-    [string]$Cmdline = "console=ttyS0 fbcon",
+    [string]$Cmdline = "console=ttyS0 fbcon ip=dhcp",
     [string]$Image = "build\ferrite-usb.img",
     [string]$Iso = "build\ferrite.iso"
 )
@@ -39,16 +39,61 @@ foreach ($f in @($Kernel, $Initrd, $Loader)) {
     if (-not (Test-Path $f)) { throw "missing input: $f" }
 }
 
-# ---- FAT16 layout (pinned: do not recompute) --------------------------------
+$KernelBytes = [IO.File]::ReadAllBytes($Kernel)
+$InitrdBytes = [IO.File]::ReadAllBytes($Initrd)
+$LoaderBytes = [IO.File]::ReadAllBytes($Loader)
+$CmdlineBytes = [Text.Encoding]::ASCII.GetBytes($Cmdline)
+
+# ---- FAT16 layout (dynamic: min 16 MiB, up to 2 GiB) ------------------------
 $BPS = 512
-$SPC = 4
 $RESERVED = 1
 $FATS = 2
 $ROOT_ENTRIES = 512
-$TOTAL = 32768            # 16 MiB
-$FAT_SECTORS = 32
 $ROOT_SECTORS = 32
-$DATA_START = 97          # 1 + 2*32 + 32
+$MIN_TOTAL = 32768        # 16 MiB floor
+$MAX_TOTAL = 4194304      # 2 GiB FAT16 limit
+$FileSizes = @($KernelBytes.Length, $InitrdBytes.Length, $LoaderBytes.Length, $CmdlineBytes.Length)
+$SPC = 0
+$TOTAL = 0
+$FAT_SECTORS = 0
+foreach ($trySPC in @(4, 8, 16, 32, 64)) {
+    $tryCB = $BPS * $trySPC
+    $clustersNeeded = 8   # 3 subdirectories plus slack for LFN entries
+    foreach ($len in $FileSizes) {
+        $clustersNeeded += [int][math]::Ceiling($len / $tryCB)
+    }
+    $tryTotal = $MIN_TOTAL
+    $ok = $false
+    while ($tryTotal -le $MAX_TOTAL) {
+        $fat = 1
+        for ($i = 0; $i -lt 8; $i++) {
+            $dataSectors = $tryTotal - $RESERVED - $ROOT_SECTORS - $FATS * $fat
+            if ($dataSectors -le 0) { break }
+            $cl = [int][math]::Floor($dataSectors / $trySPC)
+            $need = [int][math]::Ceiling((($cl + 2) * 2) / $BPS)
+            if ($need -lt 1) { $need = 1 }
+            if ($need -eq $fat) { break }
+            $fat = $need
+        }
+        $dataSectors = $tryTotal - $RESERVED - $ROOT_SECTORS - $FATS * $fat
+        if ($dataSectors -le 0) { break }
+        $clusters = [int][math]::Floor($dataSectors / $trySPC)
+        if ($clusters -gt 65524) { break }   # FAT16 max cluster count; try a larger SPC
+        if ($clusters -ge 4085 -and $clusters -ge $clustersNeeded) {
+            $ok = $true
+            $SPC = $trySPC
+            $TOTAL = $tryTotal
+            $FAT_SECTORS = $fat
+            break
+        }
+        $tryTotal += 2048
+    }
+    if ($ok) { break }
+}
+if ($SPC -eq 0) {
+    throw "image files need more than the 2 GiB FAT16 limit (FAT32 would be required)"
+}
+$DATA_START = $RESERVED + $FATS * $FAT_SECTORS + $ROOT_SECTORS
 $CLUSTER_BYTES = $BPS * $SPC
 
 $Img = New-Object byte[] ($TOTAL * $BPS)
@@ -185,11 +230,6 @@ function Set-Cluster([byte[]]$entry, [int]$cluster) {
 }
 
 # ---- assemble the volume ----------------------------------------------------
-$KernelBytes = [IO.File]::ReadAllBytes($Kernel)
-$InitrdBytes = [IO.File]::ReadAllBytes($Initrd)
-$LoaderBytes = [IO.File]::ReadAllBytes($Loader)
-$CmdlineBytes = [Text.Encoding]::ASCII.GetBytes($Cmdline)
-
 New-Dir "/"
 New-Dir "EFI"
 New-Dir "EFI/BOOT"
@@ -238,13 +278,18 @@ $bs[13] = [byte]$SPC
 [Array]::Copy([BitConverter]::GetBytes([uint16]$RESERVED), 0, $bs, 14, 2)
 $bs[16] = [byte]$FATS
 [Array]::Copy([BitConverter]::GetBytes([uint16]$ROOT_ENTRIES), 0, $bs, 17, 2)
-[Array]::Copy([BitConverter]::GetBytes([uint16]$TOTAL), 0, $bs, 19, 2)
+if ($TOTAL -lt 65536) {
+    [Array]::Copy([BitConverter]::GetBytes([uint16]$TOTAL), 0, $bs, 19, 2)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]0), 0, $bs, 32, 4)
+} else {
+    [Array]::Copy([BitConverter]::GetBytes([uint16]0), 0, $bs, 19, 2)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]$TOTAL), 0, $bs, 32, 4)
+}
 $bs[21] = 0xF8
 [Array]::Copy([BitConverter]::GetBytes([uint16]$FAT_SECTORS), 0, $bs, 22, 2)
 [Array]::Copy([BitConverter]::GetBytes([uint16]32), 0, $bs, 24, 2)   # sectors/track
 [Array]::Copy([BitConverter]::GetBytes([uint16]64), 0, $bs, 26, 2)   # heads
 [Array]::Copy([BitConverter]::GetBytes([uint32]0), 0, $bs, 28, 4)    # hidden
-[Array]::Copy([BitConverter]::GetBytes([uint32]0), 0, $bs, 32, 4)    # total32
 $bs[36] = 0x80
 $bs[38] = 0x29
 [Array]::Copy([BitConverter]::GetBytes([uint32]0x46525254), 0, $bs, 39, 4)
@@ -373,7 +418,11 @@ $ck = (0x10000 - $sum) -band 0xFFFF
 $cat[28] = [byte]($ck -band 0xFF)
 $cat[29] = [byte]($ck -shr 8)
 $cat[32] = 0x88
-Put-Le16 $cat 38 ($Img.Length / 512)
+# UEFI: Sector Count 0 or 1 means the EFI partition runs from the image start
+# to the end of the CD-ROM. Use that for images that overflow the 16-bit field.
+$bootSectors = [int]($Img.Length / 512)
+if ($bootSectors -gt 65535) { $bootSectors = 1 }
+Put-Le16 $cat 38 $bootSectors
 Put-Le32 $cat 40 $LBA_DATA
 [Array]::Copy($cat, 0, $isoBytes, $LBA_CAT * $SEC, $SEC)
 

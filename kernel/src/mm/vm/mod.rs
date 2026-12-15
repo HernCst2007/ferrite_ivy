@@ -12,6 +12,7 @@ use crate::errno::*;
 use crate::fs::Inode;
 use crate::sync::SleepRwLock;
 use super::paging::{self, table, A, ADDR_MASK, D, NX, P, PCD, PS, PWT, U, W};
+use super::swap::{self, is_swap_entry, make_swap_entry, swap_entry_slot, SW_SWAP};
 use super::{frame, page_ptr, PAGE_SIZE, USER_END};
 
 pub use crate::uapi::mm::{MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE};
@@ -26,10 +27,10 @@ const VMA_NOHUGEPAGE: u32 = 1 << 30;
 pub(self) const TLB_SINGLE_PAGE_CEILING: usize = 32;
 
 /// PTE software bit: page is mapped but PROT_NONE (P cleared, frame kept).
-const SW_PROTNONE: u64 = 1 << 9;
+pub(crate) const SW_PROTNONE: u64 = 1 << 9;
 /// PTE software bit: device MMIO mapping (e.g. `/dev/fb0`, PCI BARs) — not
 /// tracked in RAM buddy `frame::refcount` (never call `frame::get/put`).
-const SW_MMIO: u64 = 1 << 10;
+pub(crate) const SW_MMIO: u64 = 1 << 10;
 
 #[derive(Clone)]
 pub struct Vma {
@@ -78,7 +79,15 @@ pub fn init() {
     let Some(pfn) = frame::alloc_zeroed() else { panic!("vm::init: zero page alloc failed") };
     ZERO_PFN.set(pfn);
 }
-fn zero_pfn() -> usize { *ZERO_PFN.get() }
+pub(crate) fn zero_pfn() -> usize { *ZERO_PFN.get() }
+
+/// Load and decompress a swap slot directly into `pfn` (no 4 KiB stack copy).
+#[inline(never)]
+fn load_swap_page(slot: u64, pfn: usize) -> KResult<()> {
+    let mut blob = [0u8; PAGE_SIZE];
+    let n = swap::load(slot, &mut blob)?;
+    super::with_page_bytes_mut(pfn, |out| swap::zram::decompress_page(&blob[..n], out))
+}
 
 #[inline]
 fn pte_flags(prot: u32, writable: bool) -> u64 {
@@ -403,7 +412,9 @@ impl Mm {
             let pt = table(*pd & ADDR_MASK);
             let i = ((a >> 12) & 511) as usize;
             let e = pt[i];
-            if e & (P | SW_PROTNONE) != 0 {
+            if is_swap_entry(e) {
+                // Swap entry: keep the slot; the new `prot` applies on swap-in.
+            } else if e & (P | SW_PROTNONE) != 0 {
                 let pa = e & ADDR_MASK;
                 let keep_w = e & W != 0 && prot & PROT_WRITE != 0;
                 let mmio_bits = e & (SW_MMIO | PWT | PCD);
@@ -583,6 +594,7 @@ impl Mm {
             Huge(u64),
             Cow(u64, usize),
             File { file: Arc<dyn Inode>, idx: u64, priv_copy: bool },
+            SwapIn { slot: u64, restored_pfn: usize, writable: bool },
         }
         let prep = {
             let r = self.inner.read();
@@ -627,6 +639,18 @@ impl Mm {
                     } else {
                         None
                     }
+                } else if is_swap_entry(pte_val) {
+                    let slot = swap_entry_slot(pte_val);
+                    let Some(np) = frame::alloc_page() else { return Some(Err(ENOMEM)) };
+                    if let Err(err) = load_swap_page(slot, np) {
+                        frame::put(np);
+                        return Some(Err(err));
+                    }
+                    Some(Prep::SwapIn {
+                        slot,
+                        restored_pfn: np,
+                        writable: write && vma.prot & PROT_WRITE != 0,
+                    })
                 } else if let Some(ref f) = vma.file {
                     let idx = vma.pgoff + (page - vma.start) / 4096;
                     // Fast lock-retaining path for warm RAM page-cache hits (ext4, tmpfs):
@@ -812,6 +836,30 @@ impl Mm {
                 frame::put_huge(pfn);
                 None
             }
+            Prep::SwapIn { slot, restored_pfn, writable } => {
+                let w = self.inner.write();
+                if let Some(vma) = find_vma(&w.vmas, addr) {
+                    if (!write || vma.prot & PROT_WRITE != 0)
+                        && (!exec || vma.prot & PROT_EXEC != 0)
+                        && vma.prot != 0
+                    {
+                        if let Some(pte) = paging::walk(self.pml4, page, false) {
+                            let cur = *pte;
+                            if is_swap_entry(cur) && swap_entry_slot(cur) == slot {
+                                *pte = ((restored_pfn as u64) << 12) | pte_flags(vma.prot, writable);
+                                unsafe { cpu::invlpg(page) };
+                                self.shootdown_others(page, page + 4096);
+                                drop(w);
+                                swap::free(slot);
+                                return Some(Ok(()));
+                            }
+                        }
+                    }
+                }
+                drop(w);
+                frame::put(restored_pfn);
+                None
+            }
             Prep::Cow(expected_e, old_pfn) => {
                 let np = if old_pfn == zero_pfn() {
                     match frame::alloc_zeroed() { Some(p) => p, None => { frame::put(old_pfn); return Some(Err(ENOMEM)) } }
@@ -913,6 +961,20 @@ impl Mm {
                 self.shootdown_others(page, page + 4096);
                 frame::put(pfn);
             }
+            return Ok(None);
+        }
+        if is_swap_entry(e) {
+            let slot = swap_entry_slot(e);
+            let np = frame::alloc_page().ok_or(ENOMEM)?;
+            if let Err(err) = load_swap_page(slot, np) {
+                frame::put(np);
+                return Err(err);
+            }
+            let writable = write && vma.prot & PROT_WRITE != 0;
+            *pte = ((np as u64) << 12) | pte_flags(vma.prot, writable);
+            unsafe { cpu::invlpg(page) };
+            self.shootdown_others(page, page + 4096);
+            swap::free(slot);
             return Ok(None);
         }
         // not present: populate
@@ -1063,7 +1125,11 @@ impl Mm {
     /// Install a specific frame (takes the caller's reference).
     pub fn map_frame(&self, va: u64, pfn: usize, prot: u32) -> KResult<()> {
         let pte = paging::walk(self.pml4, va, true).ok_or(ENOMEM)?;
-        if *pte & (P | SW_PROTNONE) != 0 { frame::put(((*pte & ADDR_MASK) >> 12) as usize); }
+        if *pte & (P | SW_PROTNONE) != 0 {
+            frame::put(((*pte & ADDR_MASK) >> 12) as usize);
+        } else if is_swap_entry(*pte) {
+            swap::free(swap_entry_slot(*pte));
+        }
         *pte = ((pfn as u64) << 12) | pte_flags(prot, true);
         Ok(())
     }
@@ -1112,6 +1178,13 @@ impl Mm {
                 let hi = end.min(v.end);
                 let mut a = lo;
                 while a < hi {
+                    if gather.is_full() {
+                        if flushed >= TLB_SINGLE_PAGE_CEILING { flush_all(); }
+                        self.shootdown_others(start, end);
+                        gather.flush();
+                        flushed = 0;
+                        huge_zapped = false;
+                    }
                     let l4 = table(self.pml4)[((a >> 39) & 511) as usize];
                     if l4 & P == 0 { a = ((a >> 39) + 1) << 39; continue }
                     let l3 = table(l4 & ADDR_MASK)[((a >> 30) & 511) as usize];
@@ -1125,9 +1198,16 @@ impl Mm {
                     let pt = table(pd & ADDR_MASK);
                     let next_2m = (((a >> 21) + 1) << 21).min(hi);
                     while a < next_2m {
+                        if gather.is_full() {
+                            if flushed >= TLB_SINGLE_PAGE_CEILING { flush_all(); }
+                            self.shootdown_others(start, end);
+                            gather.flush();
+                            flushed = 0;
+                            huge_zapped = false;
+                        }
                         let i = ((a >> 12) & 511) as usize;
                         let atom = unsafe { &*(pt.as_ptr().add(i) as *const AtomicU64) };
-                        if atom.load(Ordering::Relaxed) & (P | SW_PROTNONE) != 0 {
+                        if atom.load(Ordering::Relaxed) & (P | SW_PROTNONE | SW_SWAP) != 0 {
                             let old = atom.swap(0, Ordering::AcqRel);
                             if old & (P | SW_PROTNONE) != 0 {
                                 if old & SW_MMIO == 0 {
@@ -1135,6 +1215,8 @@ impl Mm {
                                 }
                                 if old & P != 0 && flushed < TLB_SINGLE_PAGE_CEILING { unsafe { cpu::invlpg(a) }; }
                                 flushed += 1;
+                            } else if is_swap_entry(old) {
+                                swap::free(swap_entry_slot(old));
                             }
                         }
                         a += 4096;
@@ -1157,6 +1239,13 @@ impl Mm {
                 let hi = end.min(v.end);
                 let mut a = lo;
                 while a < hi {
+                    if gather.is_full() {
+                        if flushed >= TLB_SINGLE_PAGE_CEILING { flush_all(); }
+                        self.shootdown_others(start, end);
+                        gather.flush();
+                        flushed = 0;
+                        huge_zapped = false;
+                    }
                     let l4 = table(self.pml4)[((a >> 39) & 511) as usize];
                     if l4 & P == 0 { a = ((a >> 39) + 1) << 39; continue }
                     let l3 = table(l4 & ADDR_MASK)[((a >> 30) & 511) as usize];
@@ -1178,9 +1267,19 @@ impl Mm {
                     let pt = table(*pd & ADDR_MASK);
                     let next_2m = (((a >> 21) + 1) << 21).min(hi);
                     while a < next_2m {
+                        if gather.is_full() {
+                            if flushed >= TLB_SINGLE_PAGE_CEILING { flush_all(); }
+                            self.shootdown_others(start, end);
+                            gather.flush();
+                            flushed = 0;
+                            huge_zapped = false;
+                        }
                         let i = ((a >> 12) & 511) as usize;
                         let e = pt[i];
-                        if e & (P | SW_PROTNONE) != 0 {
+                        if is_swap_entry(e) {
+                            pt[i] = 0;
+                            swap::free(swap_entry_slot(e));
+                        } else if e & (P | SW_PROTNONE) != 0 {
                             pt[i] = 0;
                             if e & SW_MMIO == 0 {
                                 gather.push(((e & ADDR_MASK) >> 12) as usize);
@@ -1391,6 +1490,12 @@ fn copy_level(src: u64, level: u32, base: u64, vmas: &BTreeMap<u64, Vma>) -> KRe
             continue;
         }
         if level == 1 {
+            if is_swap_entry(e) {
+                // Child gets its own compressed copy of the slot.
+                let new_slot = swap::duplicate(swap_entry_slot(e))?;
+                d[i] = make_swap_entry(new_slot);
+                continue;
+            }
             if e & (P | SW_PROTNONE) == 0 { continue }
             if e & SW_MMIO != 0 {
                 d[i] = e;
@@ -1418,7 +1523,9 @@ fn free_level(pa: u64, level: u32, batch: &mut frame::FreeBatch) {
     for i in 0..512 {
         let e = t[i];
         if level == 1 {
-            if e & (P | SW_PROTNONE) != 0 && e & SW_MMIO == 0 {
+            if is_swap_entry(e) {
+                swap::free(swap_entry_slot(e));
+            } else if e & (P | SW_PROTNONE) != 0 && e & SW_MMIO == 0 {
                 batch.put(((e & ADDR_MASK) >> 12) as usize);
             }
         } else if level == 2 && e & PS != 0 {
@@ -1438,6 +1545,13 @@ impl Mm {
         let mut huge_zapped = false;
         let mut gather = GatherFree::new();
         while a < end {
+            if gather.is_full() {
+                if flushed >= TLB_SINGLE_PAGE_CEILING { flush_all(); }
+                self.shootdown_others(start, end);
+                gather.flush();
+                flushed = 0;
+                huge_zapped = false;
+            }
             // skip whole missing upper-level tables quickly
             let l4 = table(self.pml4)[((a >> 39) & 511) as usize];
             if l4 & P == 0 { a = ((a >> 39) + 1) << 39; continue }
@@ -1461,7 +1575,10 @@ impl Mm {
             let pt = table(l2 & ADDR_MASK);
             let i = ((a >> 12) & 511) as usize;
             let e = pt[i];
-            if e & (P | SW_PROTNONE) != 0 {
+            if is_swap_entry(e) {
+                pt[i] = 0;
+                swap::free(swap_entry_slot(e));
+            } else if e & (P | SW_PROTNONE) != 0 {
                 pt[i] = 0;
                 if e & SW_MMIO == 0 {
                     gather.push(((e & ADDR_MASK) >> 12) as usize);
@@ -1484,35 +1601,43 @@ impl Mm {
 struct GatherFree {
     inline: [usize; 64],
     n: usize,
-    overflow: Vec<usize>,
-    huge: Vec<u64>,
+    huge: [u64; 16],
+    nhuge: usize,
 }
 impl GatherFree {
     #[inline]
     fn new() -> Self {
-        Self { inline: [0; 64], n: 0, overflow: Vec::new(), huge: Vec::new() }
+        Self { inline: [0; 64], n: 0, huge: [0; 16], nhuge: 0 }
     }
     #[inline]
     fn push(&mut self, pfn: usize) {
         if self.n < 64 {
             self.inline[self.n] = pfn;
             self.n += 1;
-        } else {
-            self.overflow.push(pfn);
         }
     }
     #[inline]
-    fn push_huge(&mut self, e: u64) { self.huge.push(e); }
+    fn push_huge(&mut self, e: u64) {
+        if self.nhuge < 16 {
+            self.huge[self.nhuge] = e;
+            self.nhuge += 1;
+        }
+    }
     #[inline]
-    fn free_all(self) {
+    fn is_full(&self) -> bool { self.n >= 64 || self.nhuge >= 16 }
+    #[inline]
+    fn flush(&mut self) {
         if self.n > 0 {
             let mut batch = frame::FreeBatch::new();
             for &pfn in &self.inline[..self.n] { batch.put(pfn); }
-            for pfn in self.overflow { batch.put(pfn); }
             batch.flush();
+            self.n = 0;
         }
-        for e in self.huge { put_huge(e); }
+        for i in 0..self.nhuge { put_huge(self.huge[i]); }
+        self.nhuge = 0;
     }
+    #[inline]
+    fn free_all(mut self) { self.flush(); }
 }
 
 const HUGE: u64 = 2 << 20;
@@ -1552,6 +1677,28 @@ pub fn page_fault(f: &mut TrapFrame) {
             return;
         }
         if r == Err(ENOMEM) {
+            if crate::mm::swap::enabled() {
+                cpu::irq_enable();
+                let freed = crate::mm::swap::reclaim::reclaim_some(64);
+                if freed > 0 {
+                    let r2 = if addr < USER_END {
+                        crate::task::current().mm_ref().fault(addr, write, exec)
+                    } else { Err(EFAULT) };
+                    cpu::irq_disable();
+                    if r2.is_ok() { return; }
+                    if let Some(fix) = fixup { f.rip = fix; return; }
+                    if r2 == Err(ENXIO) {
+                        crate::task::signal::force(f, crate::task::signal::SIGBUS, 2, addr);
+                        return;
+                    }
+                    if r2 != Err(ENOMEM) {
+                        crate::task::signal::force_segv(f, addr, r2 == Err(EFAULT));
+                        return;
+                    }
+                } else {
+                    cpu::irq_disable();
+                }
+            }
             let cur = crate::task::current();
             let raw = *cur.comm.lock();
             let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());

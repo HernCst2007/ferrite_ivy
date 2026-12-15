@@ -137,6 +137,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     time::init();
     random::init();
     mm::vm::init();
+    mm::swap::init();
     vdso::init();
     let (ioapic, cpus) = bootinfo::madt(bi.rsdp);
     power::init(bi.rsdp);
@@ -181,6 +182,7 @@ pub extern "C" fn kmain(start_info: u64) -> ! {
     klog::stage(2, 5, "STORAGE, USB, NETWORK & AUDIO");
     nvme::init();
     kbd::init(bi.cmdline);
+    println!("kbd: layout {} (ferrite.kbd=abnt2 troca)", kbd::layout().name());
     arch::ps2::init();
     usb::init();
     inet::init(bi.cmdline);

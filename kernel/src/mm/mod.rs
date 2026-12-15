@@ -2,6 +2,7 @@ pub mod frame;
 pub mod heap;
 pub mod paging;
 pub mod vm;
+pub mod swap;
 pub mod uaccess;
 pub mod vmalloc;
 

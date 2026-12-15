@@ -1101,7 +1101,18 @@ fn print_stamp(secs: i64) {
 // ---------------------------------------------------------------------------
 // Line editor: raw console, cursor at the end of the line, history recall
 // ---------------------------------------------------------------------------
-const PROMPT: &[u8] = b"ferrite-init> ";
+fn write_prompt() {
+    out(b"ferrite-init ");
+    let buf = path_b();
+    let r = unsafe { syscall3(SYS_GETCWD, buf.as_mut_ptr() as u64, buf.len() as u64, 0) };
+    if r > 0 {
+        let mut n = r as usize;
+        if n > buf.len() { n = buf.len() }
+        while n > 0 && buf[n - 1] == 0 { n -= 1 }
+        out(&buf[..n]);
+    }
+    out(b"> ");
+}
 const HIST_ENTRIES: usize = 8;
 const HIST_BYTES: usize = 128;
 const ESC_TIMEOUT_MS: i64 = 50;
@@ -1251,7 +1262,7 @@ fn readline(line: &mut [u8; LINE_MAX]) -> i32 {
     let mut len = 0usize;
     let mut cur = 0usize;
     let mut hidx = 0usize;
-    out(PROMPT);
+    write_prompt();
     loop {
         let c = read_byte(IDLE_MS);
         if c < 0 { return -1 }
@@ -1306,7 +1317,7 @@ fn readline(line: &mut [u8; LINE_MAX]) -> i32 {
                 len = 0;
                 cur = 0;
                 hidx = 0;
-                out(PROMPT);
+                write_prompt();
             }
             0x04 => {
                 if len == 0 {
@@ -1316,7 +1327,7 @@ fn readline(line: &mut [u8; LINE_MAX]) -> i32 {
             }
             0x0c => {
                 clear_screen();
-                out(PROMPT);
+                write_prompt();
                 out(&line[..len]);
                 move_left(len - cur);
             }
@@ -2744,6 +2755,40 @@ fn cmd_sleep(a: &[&[u8]]) -> i32 {
     0
 }
 
+/// Shows the keyboard layout the kernel booted with (ferrite.kbd=...).
+fn cmd_kbd(_a: &[&[u8]]) -> i32 {
+    let fd = open_read(b"/proc/cmdline");
+    let io = io_buf();
+    let mut layout: &[u8] = b"us";
+    if fd >= 0 {
+        let n = read_fd(fd, io);
+        close_fd(fd);
+        if n > 0 {
+            let n = n as usize;
+            let key = b"ferrite.kbd=";
+            let mut i = 0;
+            while i + key.len() < n {
+                if eq(&io[i..i + key.len()], key) {
+                    let mut j = i + key.len();
+                    while j < n && io[j] != b' ' && io[j] != b'\n' && io[j] != b'\r' { j += 1 }
+                    layout = if j > i + key.len() { &io[i + key.len()..j] } else { b"us" };
+                    break;
+                }
+                i += 1;
+            }
+        }
+    }
+    out(b"layout do teclado: ");
+    out(layout);
+    out(b"\n");
+    if eq(layout, b"abnt2") || eq(layout, b"br-abnt2") {
+        out(b"(ABNT2: barra, interrogacao, ponto-e-virgula, barra invertida, ^, acentos)\n");
+    } else {
+        out(b"(US: para ABNT2 use 'ferrite.kbd=abnt2' no CMDLINE.TXT)\n");
+    }
+    0
+}
+
 fn cmd_whoami(_a: &[&[u8]]) -> i32 {
     let uid = unsafe { syscall3(SYS_GETUID, 0, 0, 0) };
     if uid == 0 {
@@ -2815,6 +2860,7 @@ const CMDS: &[Entry] = &[
     Entry { name: b"umount", run: cmd_umount, help: b"desmonta um ponto" },
     Entry { name: b"sleep", run: cmd_sleep, help: b"espera N segundos" },
     Entry { name: b"whoami", run: cmd_whoami, help: b"usuario atual" },
+    Entry { name: b"kbd", run: cmd_kbd, help: b"layout do teclado" },
     Entry { name: b"poweroff", run: cmd_poweroff, help: b"desliga a maquina" },
     Entry { name: b"reboot", run: cmd_reboot, help: b"reinicia a maquina" },
 ];

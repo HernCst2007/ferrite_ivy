@@ -55,17 +55,45 @@ function Newc-Entry([string]$Name, [uint32]$Mode, [byte[]]$Body, [uint32]$Ino = 
 }
 
 $initBytes = [IO.File]::ReadAllBytes($Init)
+$apkDir = Join-Path $Root "third_party\apk"
+$apkBin = [IO.File]::ReadAllBytes((Join-Path $apkDir "apk.static"))
+$apkCa = [IO.File]::ReadAllBytes((Join-Path $apkDir "ca-certificates.crt"))
 $out = New-Object IO.MemoryStream
-$e1 = Newc-Entry "init" 0x81ED $initBytes 1   # S_IFREG | 0755
-$out.Write($e1, 0, $e1.Length)
+$script:NextIno = 0
+function Add-Cpio([string]$Name, [uint32]$Mode, [byte[]]$Body) {
+    $script:NextIno++
+    $e = Newc-Entry $Name $Mode $Body $script:NextIno
+    $out.Write($e, 0, $e.Length)
+}
+Add-Cpio "init" 0x81ED $initBytes
+foreach ($d in @(
+    "bin", "sbin", "lib", "lib/apk", "lib/apk/db", "lib/apk/exec",
+    "usr", "usr/bin", "usr/lib", "usr/sbin", "usr/share",
+    "etc", "etc/apk", "etc/apk/keys", "etc/apk/protected_paths.d", "etc/ssl", "etc/ssl/certs",
+    "var", "var/cache", "var/cache/apk", "var/log", "var/tmp",
+    "tmp", "run", "root", "home", "home/user", "proc", "sys", "dev", "mnt", "opt", "srv"
+)) {
+    Add-Cpio $d 0x41ED ([byte[]]@())
+}
 # /bin/sh is the same binary: the shell resolves it through PATH, so running
 # it starts a nested shell and exercises clone/execve/wait4 end to end.
-$bin = Newc-Entry "bin" 0x41ED ([byte[]]@()) 2   # S_IFDIR | 0755
-$out.Write($bin, 0, $bin.Length)
-$sh = Newc-Entry "bin/sh" 0x81ED $initBytes 3
-$out.Write($sh, 0, $sh.Length)
-$e2 = Newc-Entry "TRAILER!!!" 0 ([byte[]]@())
-$out.Write($e2, 0, $e2.Length)
+Add-Cpio "bin/sh" 0x81ED $initBytes
+Add-Cpio "bin/apk" 0x81ED $apkBin
+Add-Cpio "bin/apk.static" 0xA1FF ([Text.Encoding]::ASCII.GetBytes("apk"))
+$repos = "https://dl-cdn.alpinelinux.org/alpine/v3.25/main`nhttps://dl-cdn.alpinelinux.org/alpine/v3.25/community`n"
+Add-Cpio "etc/apk/repositories" 0x81A4 ([Text.Encoding]::ASCII.GetBytes($repos))
+Add-Cpio "etc/apk/arch" 0x81A4 ([Text.Encoding]::ASCII.GetBytes("x86_64`n"))
+Add-Cpio "etc/apk/world" 0x81A4 ([byte[]]@())
+Add-Cpio "lib/apk/db/installed" 0x81A4 ([byte[]]@())
+Add-Cpio "lib/apk/db/triggers" 0x81A4 ([byte[]]@())
+foreach ($k in (Get-ChildItem (Join-Path $apkDir "keys") -File)) {
+    Add-Cpio ("etc/apk/keys/" + $k.Name) 0x81A4 ([IO.File]::ReadAllBytes($k.FullName))
+}
+Add-Cpio "etc/ssl/certs/ca-certificates.crt" 0x81A4 $apkCa
+Add-Cpio "etc/ssl/cert.pem" 0xA1FF ([Text.Encoding]::ASCII.GetBytes("certs/ca-certificates.crt"))
+Add-Cpio "etc/passwd" 0x81A4 ([Text.Encoding]::ASCII.GetBytes("root:x:0:0:root:/root:/bin/sh`n"))
+Add-Cpio "etc/group" 0x81A4 ([Text.Encoding]::ASCII.GetBytes("root:x:0:`n"))
+Add-Cpio "TRAILER!!!" 0 ([byte[]]@())
 [IO.File]::WriteAllBytes((Join-Path $BuildDir "initramfs.cpio"), $out.ToArray())
 
 Write-Host "build\initramfs.cpio ($($out.Length) bytes) <- build\init ($($initBytes.Length) bytes)"

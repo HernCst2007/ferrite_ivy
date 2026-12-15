@@ -1,0 +1,30 @@
+[package]
+name = "lz4_flex"
+version = "0.11.5"
+edition = "2021"
+rust-version = "1.81"
+authors = [
+    "Pascal Seitz <pascal.seitz@gmail.com>",
+    "Arthur Silva <arthurprs@gmail.com>",
+    "ticki <Ticki@users.noreply.github.com>",
+]
+description = "Fastest LZ4 implementation in Rust, no unsafe by default."
+repository = "https://github.com/pseitz/lz4_flex"
+readme = "README.md"
+keywords = ["compression", "lz4", "compress", "decompression", "decompress"]
+license = "MIT"
+
+[features]
+default = ["std", "safe-encode", "safe-decode", "checked-decode"]
+checked-decode = []
+safe-decode = []
+safe-encode = []
+# Frame format is not used by ferrite; keep the feature flag so the crate's
+# `cfg(feature = "frame")` does not trip `unexpected_cfgs`.
+frame = ["std"]
+nightly = []
+std = []
+
+[lib]
+name = "lz4_flex"
+path = "src/lib.rs"
