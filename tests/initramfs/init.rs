@@ -19,6 +19,9 @@ const SYS_READ: u64 = 0;
 const SYS_WRITE: u64 = 1;
 const SYS_CLOSE: u64 = 3;
 const SYS_POLL: u64 = 7;
+const SYS_DUP3: u64 = 292;
+const SYS_PIPE2: u64 = 293;
+const SYS_IOCTL: u64 = 16;
 const SYS_MMAP: u64 = 9;
 const SYS_NANOSLEEP: u64 = 35;
 const SYS_UNAME: u64 = 63;
@@ -30,6 +33,7 @@ const SYS_MOUNT: u64 = 165;
 const SYS_UMOUNT2: u64 = 166;
 const SYS_REBOOT: u64 = 169;
 const SYS_GETDENTS64: u64 = 217;
+const SYS_FCHMODAT: u64 = 268;
 const SYS_CLOCK_GETTIME: u64 = 228;
 const SYS_EXIT_GROUP: u64 = 231;
 const SYS_OPENAT: u64 = 257;
@@ -51,8 +55,15 @@ const O_RDONLY: u32 = 0;
 const O_WRONLY: u32 = 1;
 const O_CREAT: u32 = 0o100;
 const O_DIRECTORY: u32 = 0o200000;
+const O_TRUNC: u32 = 0o1000;
+const O_APPEND: u32 = 0o2000;
+const O_MODE: u32 = 0o644;
+const MAX_STAGES: usize = 4;
 
 const POLLIN: i16 = 1;
+const TCGETS: u64 = 0x5401;
+const TCSETS: u64 = 0x5402;
+const TIOCGWINSZ: u64 = 0x5413;
 const IDLE_MS: i64 = 300_000;
 const MAX_ARGS: usize = 8;
 const EMPTY: &[u8] = b"";
@@ -78,6 +89,9 @@ static mut WAIT_STATUS: i32 = 0;
 
 // Default search path used until `export PATH=...` overrides it.
 const DEFAULT_PATH: &[u8] = b"/bin:/usr/bin:/sbin:/usr/sbin";
+
+// Home of the interactive user: created at boot with the usual subdirectories.
+const HOME_DIR: &[u8] = b"/home/user";
 
 fn line_buf() -> &'static mut [u8; LINE_MAX] {
     unsafe { &mut *core::ptr::addr_of_mut!(LINE) }
@@ -194,8 +208,15 @@ unsafe fn write_all(fd: i32, bytes: &[u8]) {
     }
 }
 
+static mut OUT_FD: i64 = 1;
+
+fn set_out_fd(fd: i64) {
+    unsafe { *core::ptr::addr_of_mut!(OUT_FD) = fd }
+}
+
 fn out(bytes: &[u8]) {
-    unsafe { write_all(1, bytes) }
+    let fd = unsafe { *core::ptr::addr_of!(OUT_FD) };
+    unsafe { write_all(fd as i32, bytes) }
 }
 
 fn out_u64(mut v: u64) {
@@ -324,6 +345,20 @@ fn parse_u64(s: &[u8]) -> u64 {
     v
 }
 
+/// Octal mode (chmod 755) only when every byte is 0..7.
+fn parse_octal(s: &[u8]) -> Option<u32> {
+    if s.is_empty() { return None }
+    let mut v = 0u32;
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c < b'0' || c > b'7' { return None }
+        v = v * 8 + (c - b'0') as u32;
+        i += 1;
+    }
+    Some(v)
+}
+
 /// Decimal value only when every byte is a digit (used to spot /proc PIDs).
 fn digits_value(s: &[u8]) -> Option<u64> {
     if s.is_empty() { return None }
@@ -339,14 +374,26 @@ fn digits_value(s: &[u8]) -> Option<u64> {
 }
 
 /// Copy `s` into `dst` and terminate it, returning the C string pointer.
+/// A leading `~` expands to HOME_DIR, so `cat ~/Downloads/x` works.
 fn fill<'a>(dst: &'a mut [u8], s: &[u8]) -> Option<*const u8> {
-    if s.len() >= dst.len() { return None }
+    let mut base = 0usize;
+    if !s.is_empty() && s[0] == b'~' {
+        if HOME_DIR.len() >= dst.len() { return None }
+        let mut i = 0;
+        while i < HOME_DIR.len() {
+            dst[i] = HOME_DIR[i];
+            i += 1;
+        }
+        base = HOME_DIR.len();
+    }
+    let rest = &s[base..];
+    if base + rest.len() >= dst.len() { return None }
     let mut i = 0;
-    while i < s.len() {
-        dst[i] = s[i];
+    while i < rest.len() {
+        dst[base + i] = rest[i];
         i += 1;
     }
-    dst[s.len()] = 0;
+    dst[base + rest.len()] = 0;
     Some(dst.as_ptr())
 }
 
@@ -555,13 +602,196 @@ fn push_bytes(dst: &mut [u8], pos: &mut usize, s: &[u8]) -> bool {
     true
 }
 
-/// fork + execve + wait4. Returns the child's exit status (or 1 on failure).
-fn run_program(path: &[u8], args: &[&[u8]]) -> i32 {
+// ---------------------------------------------------------------------------
+// Line parsing, redirection and pipelines
+// ---------------------------------------------------------------------------
+#[derive(Clone, Copy)]
+struct Stage<'a> {
+    words: [&'a [u8]; MAX_ARGS],
+    n: usize,
+    infile: Option<&'a [u8]>,
+    outfile: Option<&'a [u8]>,
+    append: bool,
+}
+
+fn new_stage<'a>() -> Stage<'a> {
+    Stage { words: [EMPTY; MAX_ARGS], n: 0, infile: None, outfile: None, append: false }
+}
+
+/// Splits a line into pipeline stages. Recognises |, >, >> and < both as
+/// separate words and attached to the file name (>out). No quoting yet.
+fn parse_line<'a>(line: &'a [u8], stages: &mut [Stage<'a>; MAX_STAGES]) -> usize {
+    let mut ns = 1usize;
+    let mut i = 0usize;
+    let mut pending = 0u8; // 1 = truncate, 2 = append, 3 = stdin
+    while i < line.len() {
+        while i < line.len() && (line[i] == b' ' || line[i] == b'\t') { i += 1 }
+        if i >= line.len() { break }
+        let start = i;
+        while i < line.len() && line[i] != b' ' && line[i] != b'\t' { i += 1 }
+        let w = &line[start..i];
+        if pending != 0 {
+            set_redir(&mut stages[ns - 1], pending, w);
+            pending = 0;
+            continue;
+        }
+        if eq(w, b"|") {
+            if ns < MAX_STAGES {
+                stages[ns] = new_stage();
+                ns += 1;
+            }
+        } else if eq(w, b">") {
+            pending = 1;
+        } else if eq(w, b">>") {
+            pending = 2;
+        } else if eq(w, b"<") {
+            pending = 3;
+        } else if w[0] == b'>' {
+            if w.len() > 1 && w[1] == b'>' {
+                set_redir(&mut stages[ns - 1], 2, &w[2..]);
+            } else {
+                set_redir(&mut stages[ns - 1], 1, &w[1..]);
+            }
+        } else if w[0] == b'<' {
+            set_redir(&mut stages[ns - 1], 3, &w[1..]);
+        } else {
+            let s = &mut stages[ns - 1];
+            if s.n < MAX_ARGS {
+                s.words[s.n] = w;
+                s.n += 1;
+            }
+        }
+    }
+    ns
+}
+
+fn set_redir<'a>(s: &mut Stage<'a>, kind: u8, f: &'a [u8]) {
+    if f.is_empty() { return }
+    if kind == 3 {
+        s.infile = Some(f);
+    } else {
+        s.outfile = Some(f);
+        s.append = kind == 2;
+    }
+}
+
+fn open_fd(path: &[u8], flags: u32) -> i64 {
+    let p = match fill(path_a(), path) {
+        Some(p) => p,
+        None => return -36,
+    };
+    unsafe {
+        syscall6(SYS_OPENAT, AT_FDCWD as u64, p as u64, flags as u64, O_MODE as u64, 0, 0)
+    }
+}
+
+/// Creates a directory and every missing parent (mkdir -p). Returns the
+/// last errno, 0 when the tree exists.
+fn mkdir_p(path: &[u8]) -> i64 {
+    let b = path_a();
+    let mut i = 0usize;
+    let mut last = 0i64;
+    while i < path.len() {
+        while i < path.len() && path[i] == b'/' { i += 1 }
+        let start = i;
+        while i < path.len() && path[i] != b'/' { i += 1 }
+        if i == start { break }
+        if i >= b.len() { return -36 }
+        let mut k = 0;
+        while k < i {
+            b[k] = path[k];
+            k += 1;
+        }
+        b[k] = 0;
+        last = unsafe { syscall3(SYS_MKDIRAT, AT_FDCWD as u64, b.as_ptr() as u64, 0o755) };
+        if last < 0 && last != -17 { return last }
+    }
+    0
+}
+
+/// The user filesystem: home with the usual folders plus the system dirs the
+/// shell and the kernel expect (/etc for resolv.conf, /tmp, /var, ...).
+fn setup_user_fs() {
+    let dirs: [&[u8]; 20] = [
+        b"/home",
+        b"/home/user",
+        b"/home/user/Downloads",
+        b"/home/user/Documents",
+        b"/home/user/Desktop",
+        b"/home/user/Pictures",
+        b"/home/user/Music",
+        b"/home/user/Videos",
+        b"/home/user/Templates",
+        b"/home/user/Public",
+        b"/home/user/.config",
+        b"/etc",
+        b"/var",
+        b"/var/tmp",
+        b"/var/log",
+        b"/tmp",
+        b"/run",
+        b"/opt",
+        b"/mnt",
+        b"/srv",
+    ];
+    let mut i = 0;
+    while i < dirs.len() {
+        mkdir_p(dirs[i]);
+        i += 1;
+    }
+}
+
+fn builtin_index(name: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i < CMDS.len() {
+        if eq(name, CMDS[i].name) { return Some(i) }
+        i += 1;
+    }
+    None
+}
+
+// Pipe ends created for the pipeline being spawned; every child closes them
+// after dup3 so that no stage keeps another stage's end alive.
+static mut PIPE_FDS: [i64; MAX_STAGES * 2] = [-1; MAX_STAGES * 2];
+static mut PIPE_N: usize = 0;
+
+fn record_pipe(fd: i64) {
+    unsafe {
+        let n = *core::ptr::addr_of!(PIPE_N);
+        if n < MAX_STAGES * 2 {
+            *core::ptr::addr_of_mut!(PIPE_N) = n + 1;
+            let p = core::ptr::addr_of_mut!(PIPE_FDS) as *mut i64;
+            *p.add(n) = fd;
+        }
+    }
+}
+
+fn close_pipes() {
+    unsafe {
+        let n = *core::ptr::addr_of!(PIPE_N);
+        let p = core::ptr::addr_of!(PIPE_FDS) as *const i64;
+        let mut i = 0;
+        while i < n {
+            let fd = *p.add(i);
+            if fd >= 0 { close_fd(fd) }
+            i += 1;
+        }
+    }
+}
+
+fn dup_onto(fd: i64, to: i64) {
+    if fd < 0 || fd == to { return }
+    unsafe { syscall3(SYS_DUP3, fd as u64, to as u64, 0) };
+    if fd >= 2 { close_fd(fd) }
+}
+
+/// Builds argv/envp and execve's in this process; never returns.
+fn exec_now(path: &[u8], args: &[&[u8]]) -> ! {
     let pathp = match fill(path_a(), path) {
         Some(p) => p,
         None => {
             err(b"exec", path, -36);
-            return 1;
+            unsafe { exit(126) }
         }
     };
     let ab = arg_buf();
@@ -570,7 +800,7 @@ fn run_program(path: &[u8], args: &[&[u8]]) -> i32 {
     let mut i = 0;
     while i < args.len() && i < MAX_ARGS {
         argv[i] = unsafe { ab.as_mut_ptr().add(pos) } as u64;
-        if !push_bytes(ab, &mut pos, args[i]) { return 1 }
+        if !push_bytes(ab, &mut pos, args[i]) { unsafe { exit(126) } }
         ab[pos] = 0;
         pos += 1;
         i += 1;
@@ -586,14 +816,16 @@ fn run_program(path: &[u8], args: &[&[u8]]) -> i32 {
         match e {
             0 => {
                 if !push_bytes(eb, &mut epos, b"PATH=") || !push_bytes(eb, &mut epos, path_string()) {
-                    return 1;
+                    unsafe { exit(126) }
                 }
             }
             1 => {
-                if !push_bytes(eb, &mut epos, b"HOME=/") { return 1 }
+                if !push_bytes(eb, &mut epos, b"HOME=") || !push_bytes(eb, &mut epos, HOME_DIR) {
+                    unsafe { exit(126) }
+                }
             }
             _ => {
-                if !push_bytes(eb, &mut epos, b"TERM=linux") { return 1 }
+                if !push_bytes(eb, &mut epos, b"TERM=linux") { unsafe { exit(126) } }
             }
         }
         eb[epos] = 0;
@@ -602,20 +834,16 @@ fn run_program(path: &[u8], args: &[&[u8]]) -> i32 {
     }
     envp[3] = 0;
 
-    let pid = unsafe { syscall6(SYS_CLONE, SIGCHLD, 0, 0, 0, 0, 0) };
-    if pid < 0 {
-        err(b"exec", path, pid);
-        return 1;
+    unsafe {
+        syscall3(SYS_EXECVE, pathp as u64, argv.as_ptr() as u64, envp.as_ptr() as u64);
     }
-    if pid == 0 {
-        unsafe {
-            syscall3(SYS_EXECVE, pathp as u64, argv.as_ptr() as u64, envp.as_ptr() as u64);
-        }
-        out(b"exec: falhou: ");
-        out(path);
-        out(b"\n");
-        unsafe { exit(127) };
-    }
+    out(b"exec: falhou: ");
+    out(path);
+    out(b"\n");
+    unsafe { exit(127) }
+}
+
+fn wait_pid(pid: i64, name: &[u8]) -> i32 {
     let mut r;
     loop {
         r = unsafe {
@@ -624,12 +852,138 @@ fn run_program(path: &[u8], args: &[&[u8]]) -> i32 {
         if r >= 0 || r != -EINTR { break }
     }
     if r < 0 {
-        err(b"wait", path, r);
+        err(b"wait", name, r);
         return 1;
     }
     let st = unsafe { *core::ptr::addr_of!(WAIT_STATUS) };
     if st & 0x7f == 0 { (st >> 8) & 0xff } else { 128 + (st & 0x7f) }
 }
+
+/// Forks one pipeline stage: the child applies its fds, then either runs the
+/// built-in in-process or execve's the program found on PATH.
+fn spawn_stage(st: &Stage, in_fd: i64, out_fd: i64) -> i64 {
+    let pid = unsafe { syscall6(SYS_CLONE, SIGCHLD, 0, 0, 0, 0, 0) };
+    if pid != 0 { return pid }
+    dup_onto(in_fd, 0);
+    dup_onto(out_fd, 1);
+    close_pipes();
+    let w0 = st.words[0];
+    let args = &st.words[..st.n];
+    if let Some(i) = builtin_index(w0) {
+        let r = (CMDS[i].run)(args);
+        unsafe { exit(r) }
+    }
+    if let Some(prog) = resolve(w0) {
+        exec_now(prog, args);
+    }
+    out(w0);
+    out(b": comando nao encontrado (digite 'help')\n");
+    unsafe { exit(127) }
+}
+
+/// fork + execve + wait4. Returns the child's exit status (or 1 on failure).
+fn run_program(path: &[u8], args: &[&[u8]]) -> i32 {
+    let pid = unsafe { syscall6(SYS_CLONE, SIGCHLD, 0, 0, 0, 0, 0) };
+    if pid < 0 {
+        err(b"exec", path, pid);
+        return 1;
+    }
+    if pid == 0 { exec_now(path, args) }
+    wait_pid(pid, path)
+}
+
+/// Runs a line: cd/export stay in this process so they change shell state;
+/// everything else runs as a child so redirections and forks are uniform.
+fn run_line(line: &[u8]) -> i32 {
+    let mut st: [Stage; MAX_STAGES] = [new_stage(); MAX_STAGES];
+    let ns = parse_line(line, &mut st);
+    if ns == 0 || st[0].n == 0 { return 0 }
+    let w0 = st[0].words[0];
+    if ns == 1 && (eq(w0, b"cd") || eq(w0, b"export")) {
+        if let Some(i) = builtin_index(w0) {
+            return (CMDS[i].run)(&st[0].words[..st[0].n]);
+        }
+    }
+    unsafe {
+        *core::ptr::addr_of_mut!(PIPE_N) = 0;
+    }
+    let mut pids = [-1i64; MAX_STAGES];
+    let mut np = 0usize;
+    let mut prev_read = -1i64;
+    let mut status = 0i32;
+    let mut k = 0usize;
+    let mut failed = false;
+    while k < ns {
+        if st[k].n == 0 { break }
+        let last = k + 1 == ns || st[k + 1].n == 0;
+        let mut in_fd = -1i64;
+        if prev_read >= 0 {
+            in_fd = prev_read;
+        } else if let Some(f) = st[k].infile {
+            in_fd = open_fd(f, O_RDONLY);
+            if in_fd < 0 {
+                err(b"sh", f, in_fd);
+                status = 1;
+                failed = true;
+                break;
+            }
+        }
+        let mut out_fd = -1i64;
+        let mut next_read = -1i64;
+        if !last {
+            // pipe2 writes two i32 fds, not two i64.
+            let mut fds = [0i32; 2];
+            if unsafe { syscall3(SYS_PIPE2, fds.as_mut_ptr() as u64, 0, 0) } < 0 {
+                out(b"sh: pipe falhou\n");
+                status = 1;
+                failed = true;
+                break;
+            }
+            record_pipe(fds[0] as i64);
+            record_pipe(fds[1] as i64);
+            out_fd = fds[1] as i64;
+            next_read = fds[0] as i64;
+        } else if let Some(f) = st[k].outfile {
+            let flags = if st[k].append { O_WRONLY | O_CREAT | O_APPEND } else { O_WRONLY | O_CREAT | O_TRUNC };
+            out_fd = open_fd(f, flags);
+            if out_fd < 0 {
+                err(b"sh", f, out_fd);
+                status = 1;
+                failed = true;
+                break;
+            }
+        }
+        let pid = spawn_stage(&st[k], in_fd, out_fd);
+        if pid < 0 {
+            out(b"sh: fork falhou\n");
+            status = 1;
+            failed = true;
+            close_pipes();
+            if out_fd >= 0 { close_fd(out_fd) }
+            if in_fd >= 0 { close_fd(in_fd) }
+            break;
+        }
+        pids[np] = pid;
+        np += 1;
+        if out_fd >= 0 { close_fd(out_fd) }
+        if in_fd >= 0 { close_fd(in_fd) }
+        prev_read = next_read;
+        k += 1;
+    }
+    close_pipes();
+    unsafe {
+        *core::ptr::addr_of_mut!(PIPE_N) = 0;
+    }
+    let _ = failed;
+    let mut i = 0;
+    while i < np {
+        let s = wait_pid(pids[i], b"");
+        if i + 1 == np { status = s }
+        i += 1;
+    }
+    status
+}
+
 
 fn put_mode(mode: u32) {
     let mut m = [b'-'; 10];
@@ -745,9 +1099,844 @@ fn print_stamp(secs: i64) {
 }
 
 // ---------------------------------------------------------------------------
+// Line editor: raw console, cursor at the end of the line, history recall
+// ---------------------------------------------------------------------------
+const PROMPT: &[u8] = b"ferrite-init> ";
+const HIST_ENTRIES: usize = 8;
+const HIST_BYTES: usize = 128;
+const ESC_TIMEOUT_MS: i64 = 50;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Termios {
+    iflag: u32,
+    oflag: u32,
+    cflag: u32,
+    lflag: u32,
+    line: u8,
+    cc: [u8; 19],
+}
+
+struct Hist {
+    n: usize,
+    next: usize,
+    lines: [[u8; HIST_BYTES]; HIST_ENTRIES],
+    lens: [usize; HIST_ENTRIES],
+}
+
+static mut HIST: Hist = Hist {
+    n: 0,
+    next: 0,
+    lines: [[0; HIST_BYTES]; HIST_ENTRIES],
+    lens: [0; HIST_ENTRIES],
+};
+
+fn hist() -> &'static mut Hist {
+    unsafe { &mut *core::ptr::addr_of_mut!(HIST) }
+}
+
+fn hist_push(line: &[u8]) {
+    if line.is_empty() { return }
+    let h = hist();
+    let last = (h.next + HIST_ENTRIES - 1) % HIST_ENTRIES;
+    if h.n > 0 && h.lens[last] == line.len() && eq(&h.lines[last][..line.len()], line) {
+        return;
+    }
+    let n = line.len().min(HIST_BYTES);
+    let slot = h.next;
+    let mut i = 0;
+    while i < n {
+        h.lines[slot][i] = line[i];
+        i += 1;
+    }
+    h.lens[slot] = n;
+    h.next = (slot + 1) % HIST_ENTRIES;
+    if h.n < HIST_ENTRIES { h.n += 1 }
+}
+
+/// Copy the k-th most recent entry (1 = last) into dst; returns its length.
+fn hist_load(k: usize, dst: &mut [u8; LINE_MAX]) -> usize {
+    let h = hist();
+    if k == 0 || k > h.n { return 0 }
+    let slot = (h.next + HIST_ENTRIES - k) % HIST_ENTRIES;
+    let n = h.lens[slot].min(dst.len() - 1);
+    let mut i = 0;
+    while i < n {
+        dst[i] = h.lines[slot][i];
+        i += 1;
+    }
+    n
+}
+
+/// The shell edits and echoes the line itself, so the line discipline must not:
+/// no canonical buffering, no echo, no ISIG (Ctrl-C is the editor cancel).
+fn set_raw_mode() -> bool {
+    let mut t = Termios { iflag: 0, oflag: 0, cflag: 0, lflag: 0, line: 0, cc: [0; 19] };
+    if unsafe { syscall3(SYS_IOCTL, 0, TCGETS, &mut t as *mut Termios as u64) } < 0 {
+        return false;
+    }
+    t.lflag = 0;
+    unsafe { syscall3(SYS_IOCTL, 0, TCSETS, &t as *const Termios as u64) >= 0 }
+}
+
+fn read_byte(timeout_ms: i64) -> i32 {
+    let mut fds = [PollFd { fd: 0, events: POLLIN, revents: 0 }];
+    if unsafe { syscall3(SYS_POLL, fds.as_mut_ptr() as u64, 1, timeout_ms as u64) } <= 0 {
+        return -1;
+    }
+    if unsafe { (*fds.as_ptr()).revents } & POLLIN == 0 { return -1 }
+    let mut b = 0u8;
+    if unsafe { syscall3(SYS_READ, 0, &mut b as *mut u8 as u64, 1) } <= 0 { return -1 }
+    b as i32
+}
+
+fn erase_cells(n: usize) {
+    let mut i = 0;
+    while i < n {
+        out(b"\x08 \x08");
+        i += 1;
+    }
+}
+
+/// Clearing by scrolling: no escape sequence ever reaches the serial log.
+fn clear_screen() {
+    let mut ws = [0u16; 4];
+    let r = unsafe { syscall3(SYS_IOCTL, 0, TIOCGWINSZ, ws.as_mut_ptr() as u64) };
+    let n = if r == 0 && ws[0] > 0 { ws[0] as usize } else { 24 };
+    let mut i = 0;
+    while i < n {
+        out(b"\n");
+        i += 1;
+    }
+}
+
+/// Replace the text after the prompt: erase what was shown, write the new line
+/// and leave the cursor at `cur`. Only \b moves left, so no escape sequence
+/// reaches the serial log.
+fn redraw_at(line: &[u8], shown: usize, len: usize, cur: usize) {
+    erase_cells(shown);
+    out(&line[..len]);
+    move_left(len - cur);
+}
+
+fn move_left(n: usize) {
+    let mut i = 0;
+    while i < n {
+        out(b"\x08");
+        i += 1;
+    }
+}
+
+/// Reads the rest of a CSI sequence (ESC [ already consumed); returns the
+/// final byte and the first numeric parameter (0 when absent).
+fn read_csi() -> (u8, u32) {
+    let mut p = 0u32;
+    loop {
+        let d = read_byte(ESC_TIMEOUT_MS);
+        if d < 0 { return (0, 0) }
+        let b = d as u8;
+        if b >= b'0' && b <= b'9' {
+            if p < 100000 { p = p * 10 + (b - b'0') as u32; }
+        } else if b == b';' {
+            p = 0;
+        } else {
+            return (b, p);
+        }
+    }
+}
+
+/// Read one line with echo, cursor movement, history and kill keys; returns
+/// its length or -1 when the console stays idle for IDLE_MS.
+fn readline(line: &mut [u8; LINE_MAX]) -> i32 {
+    let mut len = 0usize;
+    let mut cur = 0usize;
+    let mut hidx = 0usize;
+    out(PROMPT);
+    loop {
+        let c = read_byte(IDLE_MS);
+        if c < 0 { return -1 }
+        match c as u8 {
+            b'\n' | b'\r' => {
+                out(b"\n");
+                hist_push(&line[..len]);
+                return len as i32;
+            }
+            0x7f | 0x08 => {
+                if cur > 0 {
+                    let mut i = cur - 1;
+                    while i + 1 < len { line[i] = line[i + 1]; i += 1 }
+                    len -= 1;
+                    cur -= 1;
+                    redraw_at(line, len + 1, len, cur);
+                }
+            }
+            0x0b => {
+                // Ctrl-K: kill from the cursor to the end of the line. Write the
+                // tail first so the cursor sits at the end when erasing starts.
+                out(&line[cur..len]);
+                erase_cells(len - cur);
+                len = cur;
+            }
+            0x15 => {
+                // Ctrl-U: kill the whole line.
+                out(&line[cur..len]);
+                erase_cells(len);
+                len = 0;
+                cur = 0;
+            }
+            0x17 => {
+                // Ctrl-W: kill the word before the cursor.
+                let mut start = cur;
+                while start > 0 && line[start - 1] == b' ' { start -= 1 }
+                while start > 0 && line[start - 1] != b' ' { start -= 1 }
+                if start < cur {
+                    let n = cur - start;
+                    let mut i = start;
+                    while i + n < len { line[i] = line[i + n]; i += 1 }
+                    let shown = len;
+                    len -= n;
+                    cur = start;
+                    redraw_at(line, shown, len, cur);
+                }
+            }
+            0x01 => { move_left(cur); cur = 0; }
+            0x05 => { out(&line[cur..len]); cur = len; }
+            0x03 => {
+                out(b"^C\n");
+                len = 0;
+                cur = 0;
+                hidx = 0;
+                out(PROMPT);
+            }
+            0x04 => {
+                if len == 0 {
+                    out(b"\n");
+                    unsafe { exit(0) }
+                }
+            }
+            0x0c => {
+                clear_screen();
+                out(PROMPT);
+                out(&line[..len]);
+                move_left(len - cur);
+            }
+            0x1b => {
+                if read_byte(ESC_TIMEOUT_MS) != b'[' as i32 { continue }
+                let (fin, prm) = read_csi();
+                match fin {
+                    b'A' => {
+                        if hidx < hist().n {
+                            let shown = len;
+                            hidx += 1;
+                            len = hist_load(hidx, line);
+                            cur = len;
+                            redraw_at(line, shown, len, cur);
+                        }
+                    }
+                    b'B' => {
+                        if hidx > 0 {
+                            let shown = len;
+                            hidx -= 1;
+                            len = hist_load(hidx, line);
+                            cur = len;
+                            redraw_at(line, shown, len, cur);
+                        }
+                    }
+                    b'C' => {
+                        if cur < len {
+                            out(&line[cur..cur + 1]);
+                            cur += 1;
+                        }
+                    }
+                    b'D' => {
+                        if cur > 0 {
+                            out(b"\x08");
+                            cur -= 1;
+                        }
+                    }
+                    b'H' => { move_left(cur); cur = 0; }
+                    b'F' => { out(&line[cur..len]); cur = len; }
+                    b'~' => {
+                        match prm {
+                            1 | 7 => { move_left(cur); cur = 0; }
+                            4 | 8 => { out(&line[cur..len]); cur = len; }
+                            3 => {
+                                if cur < len {
+                                    let mut i = cur;
+                                    while i + 1 < len { line[i] = line[i + 1]; i += 1 }
+                                    len -= 1;
+                                    redraw_at(line, len + 1, len, cur);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            c if c >= 0x20 && c < 0x7f => {
+                if len < line.len() - 1 {
+                    let mut i = len;
+                    while i > cur {
+                        line[i] = line[i - 1];
+                        i -= 1;
+                    }
+                    line[cur] = c;
+                    len += 1;
+                    cur += 1;
+                    hidx = 0;
+                    out(&line[cur - 1..len]);
+                    move_left(len - cur);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// curl: HTTP/1.0 over AF_INET sockets, DNS from /etc/resolv.conf
+//
+// The kernel already exposes socket/connect/sendto/recvfrom/poll (net/dispatch).
+// There is no TLS anywhere in the system yet, so only http:// URLs work.
+// ---------------------------------------------------------------------------
+const SYS_SOCKET: u64 = 41;
+const SYS_CONNECT: u64 = 42;
+const SYS_SENDTO: u64 = 44;
+const AF_INET: u64 = 2;
+const SOCK_STREAM: u64 = 1;
+const SOCK_DGRAM: u64 = 2;
+const NET_TIMEOUT_MS: i64 = 30_000;
+
+#[repr(C)]
+struct SockAddrIn {
+    family: u16,
+    port: u16,
+    addr: [u8; 4],
+    zero: [u8; 8],
+}
+
+static mut DNS_BUF: [u8; 512] = [0; 512];
+static mut HDR_BUF: [u8; 4096] = [0; 4096];
+static mut LOC_BUF: [u8; 512] = [0; 512];
+static mut REQ_BUF: [u8; 1024] = [0; 1024];
+
+fn dns_buf() -> &'static mut [u8; 512] {
+    unsafe { &mut *core::ptr::addr_of_mut!(DNS_BUF) }
+}
+fn hdr_buf() -> &'static mut [u8; 4096] {
+    unsafe { &mut *core::ptr::addr_of_mut!(HDR_BUF) }
+}
+fn loc_buf() -> &'static mut [u8; 512] {
+    unsafe { &mut *core::ptr::addr_of_mut!(LOC_BUF) }
+}
+fn req_buf() -> &'static mut [u8; 1024] {
+    unsafe { &mut *core::ptr::addr_of_mut!(REQ_BUF) }
+}
+
+fn addr_in(ip: [u8; 4], port: u16) -> SockAddrIn {
+    SockAddrIn { family: AF_INET as u16, port: port.to_be(), addr: ip, zero: [0; 8] }
+}
+
+fn fd_write(fd: i64, bytes: &[u8]) {
+    unsafe { write_all(fd as i32, bytes) }
+}
+
+fn socket_new(ty: u64) -> i64 {
+    unsafe { syscall3(SYS_SOCKET, AF_INET, ty, 0) }
+}
+
+fn poll_fd(fd: i64, events: i16, ms: i64) -> bool {
+    let mut fds = [PollFd { fd: fd as i32, events, revents: 0 }];
+    let r = unsafe { syscall3(SYS_POLL, fds.as_mut_ptr() as u64, 1, ms as u64) };
+    r > 0 && (unsafe { (*fds.as_ptr()).revents } & events) != 0
+}
+
+fn read_fd(fd: i64, buf: &mut [u8]) -> i64 {
+    unsafe { syscall3(SYS_READ, fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64) }
+}
+
+fn strip_prefix<'a>(b: &'a [u8], p: &[u8]) -> Option<&'a [u8]> {
+    if b.len() < p.len() || !eq(&b[..p.len()], p) { return None }
+    Some(&b[p.len()..])
+}
+
+/// Dotted quad only (10.0.2.2); no leading zero rules needed here.
+fn parse_ipv4(s: &[u8]) -> Option<[u8; 4]> {
+    let mut ip = [0u8; 4];
+    let mut n = 0usize;
+    let mut v = 0u32;
+    let mut digits = 0usize;
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c == b'.' {
+            if digits == 0 || n >= 3 || v > 255 { return None }
+            ip[n] = v as u8;
+            n += 1;
+            v = 0;
+            digits = 0;
+        } else if c.is_ascii_digit() {
+            v = v * 10 + (c - b'0') as u32;
+            digits += 1;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if digits == 0 || n != 3 || v > 255 { return None }
+    ip[3] = v as u8;
+    Some(ip)
+}
+
+/// First \`nameserver\` of /etc/resolv.conf (written by the kernel from the
+/// DHCP lease), else of /proc/net/pnp.
+fn dns_nameserver() -> Option<[u8; 4]> {
+    let paths: [&[u8]; 2] = [b"/etc/resolv.conf", b"/proc/net/pnp"];
+    let io = io_buf();
+    let mut k = 0;
+    while k < paths.len() {
+        let fd = open_read(paths[k]);
+        k += 1;
+        if fd < 0 { continue }
+        let n = read_fd(fd, io);
+        close_fd(fd);
+        if n <= 0 { continue }
+        let n = n as usize;
+        let key = b"nameserver";
+        let mut i = 0;
+        while i + key.len() < n {
+            if eq(&io[i..i + key.len()], key) {
+                let mut j = i + key.len();
+                while j < n && (io[j] == b' ' || io[j] == b'\t') { j += 1 }
+                let start = j;
+                while j < n && io[j] != b'\n' && io[j] != b'\r' && io[j] != b' ' { j += 1 }
+                if let Some(ip) = parse_ipv4(&io[start..j]) { return Some(ip) }
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+fn rd16(b: &[u8], at: usize) -> u32 {
+    ((b[at] as u32) << 8) | b[at + 1] as u32
+}
+
+/// Skips a (possibly compressed) DNS name; returns the offset after it.
+fn dns_skip_name(b: &[u8], mut p: usize) -> Option<usize> {
+    while p < b.len() {
+        let l = b[p];
+        if l == 0 { return Some(p + 1) }
+        if l & 0xc0 == 0xc0 { return if p + 2 <= b.len() { Some(p + 2) } else { None } }
+        p += 1 + l as usize;
+    }
+    None
+}
+
+fn dns_parse(b: &[u8]) -> Option<[u8; 4]> {
+    if b.len() < 12 { return None }
+    let qd = rd16(b, 4);
+    let an = rd16(b, 6);
+    let mut p = 12usize;
+    let mut q = 0;
+    while q < qd {
+        p = dns_skip_name(b, p)?;
+        if p + 4 > b.len() { return None }
+        p += 4;
+        q += 1;
+    }
+    let mut a = 0;
+    while a < an {
+        p = dns_skip_name(b, p)?;
+        if p + 10 > b.len() { return None }
+        let ty = rd16(b, p);
+        let rdlen = rd16(b, p + 8) as usize;
+        p += 10;
+        if p + rdlen > b.len() { return None }
+        if ty == 1 && rdlen == 4 { return Some([b[p], b[p + 1], b[p + 2], b[p + 3]]) }
+        p += rdlen;
+        a += 1;
+    }
+    None
+}
+
+fn dns_lookup(ns: [u8; 4], name: &[u8]) -> Option<[u8; 4]> {
+    let b = dns_buf();
+    b[0] = 0x46;
+    b[1] = 0x52;
+    b[2] = 0x01;
+    b[3] = 0x00;
+    b[4] = 0;
+    b[5] = 1;
+    b[6] = 0;
+    b[7] = 0;
+    b[8] = 0;
+    b[9] = 0;
+    b[10] = 0;
+    b[11] = 0;
+    let mut p = 12usize;
+    let mut i = 0usize;
+    while i < name.len() {
+        let start = i;
+        while i < name.len() && name[i] != b'.' { i += 1 }
+        let l = i - start;
+        if l == 0 || l > 63 || p + 1 + l >= 480 { return None }
+        b[p] = l as u8;
+        p += 1;
+        let mut k = 0;
+        while k < l {
+            b[p] = name[start + k];
+            p += 1;
+            k += 1;
+        }
+        if i < name.len() { i += 1 }
+    }
+    b[p] = 0;
+    p += 1;
+    b[p] = 0;
+    b[p + 1] = 1;
+    b[p + 2] = 0;
+    b[p + 3] = 1;
+    p += 4;
+
+    let fd = socket_new(SOCK_DGRAM);
+    if fd < 0 { return None }
+    let to = addr_in(ns, 53);
+    let r = unsafe {
+        syscall6(SYS_SENDTO, fd as u64, b.as_ptr() as u64, p as u64, 0,
+                 &to as *const SockAddrIn as u64, 16)
+    };
+    let mut got = None;
+    if r as usize == p && poll_fd(fd, POLLIN, 5000) {
+        let n = read_fd(fd, b);
+        if n > 12 { got = dns_parse(&b[..n as usize]) }
+    }
+    close_fd(fd);
+    got
+}
+
+fn resolve_host(host: &[u8]) -> Option<[u8; 4]> {
+    if let Some(ip) = parse_ipv4(host) { return Some(ip) }
+    if eq(host, b"localhost") { return Some([127, 0, 0, 1]) }
+    dns_lookup(dns_nameserver()?, host)
+}
+
+struct Url<'a> {
+    host: &'a [u8],
+    port: u16,
+    path: &'a [u8],
+}
+
+fn parse_url(u: &[u8]) -> Option<Url<'_>> {
+    let rest = strip_prefix(u, b"http://")?;
+    let mut i = 0;
+    while i < rest.len() && rest[i] != b'/' && rest[i] != b':' { i += 1 }
+    if i == 0 { return None }
+    let host = &rest[..i];
+    let mut port = 80u16;
+    if i < rest.len() && rest[i] == b':' {
+        i += 1;
+        let start = i;
+        let mut v = 0u32;
+        while i < rest.len() && rest[i].is_ascii_digit() {
+            v = v * 10 + (rest[i] - b'0') as u32;
+            if v > 65535 { return None }
+            i += 1;
+        }
+        if i == start || v == 0 { return None }
+        port = v as u16;
+    }
+    let path = if i < rest.len() { &rest[i..] } else { b"/" };
+    Some(Url { host, port, path })
+}
+
+struct Opts<'a> {
+    out_file: Option<&'a [u8]>,
+    show_hdr: bool,
+    head: bool,
+    data: Option<&'a [u8]>,
+    method: Option<&'a [u8]>,
+    follow: bool,
+}
+
+fn req_add(b: &mut [u8], p: &mut usize, s: &[u8]) -> bool {
+    if *p + s.len() > b.len() { return false }
+    let mut i = 0;
+    while i < s.len() {
+        b[*p] = s[i];
+        *p += 1;
+        i += 1;
+    }
+    true
+}
+
+/// First line status code (200, 404, ...), 0 when unparsable.
+fn http_status(h: &[u8]) -> i32 {
+    let mut i = 0;
+    while i < h.len() && h[i] != b' ' { i += 1 }
+    if i + 4 > h.len() { return 0 }
+    let d = [h[i + 1], h[i + 2], h[i + 3]];
+    let mut k = 0;
+    while k < 3 {
+        if !d[k].is_ascii_digit() { return 0 }
+        k += 1;
+    }
+    ((d[0] - b'0') as i32) * 100 + ((d[1] - b'0') as i32) * 10 + (d[2] - b'0') as i32
+}
+
+/// Copies the Location header into LOC_BUF; returns its length (0 if absent).
+fn http_location(h: &[u8]) -> usize {
+    let key = b"location:";
+    let mut i = 0;
+    while i + key.len() <= h.len() {
+        let mut j = 0;
+        let mut hit = true;
+        while j < key.len() {
+            let c = h[i + j];
+            let lc = if c >= b'A' && c <= b'Z' { c + 32 } else { c };
+            if lc != key[j] { hit = false; break }
+            j += 1;
+        }
+        if hit {
+            let mut k = i + key.len();
+            while k < h.len() && (h[k] == b' ' || h[k] == b'\t') { k += 1 }
+            let start = k;
+            while k < h.len() && h[k] != b'\r' && h[k] != b'\n' { k += 1 }
+            let n = k - start;
+            if n == 0 || n >= loc_buf().len() { return 0 }
+            let lb = loc_buf();
+            let mut x = 0;
+            while x < n {
+                lb[x] = h[start + x];
+                x += 1;
+            }
+            return n;
+        }
+        i += 1;
+    }
+    0
+}
+
+/// One request/response. Returns (exit code, status, Location length).
+fn http_fetch(url: &Url, opts: &Opts, out_fd: i64) -> (i32, i32, usize) {
+    let ip = match resolve_host(url.host) {
+        Some(ip) => ip,
+        None => {
+            out(b"curl: nao resolveu ");
+            out(url.host);
+            out(b"\n");
+            return (6, 0, 0);
+        }
+    };
+    let fd = socket_new(SOCK_STREAM);
+    if fd < 0 {
+        out(b"curl: socket falhou\n");
+        return (7, 0, 0);
+    }
+    let sa = addr_in(ip, url.port);
+    if unsafe { syscall3(SYS_CONNECT, fd as u64, &sa as *const SockAddrIn as u64, 16) } < 0 {
+        out(b"curl: conexao recusada\n");
+        close_fd(fd);
+        return (7, 0, 0);
+    }
+
+    let rb = req_buf();
+    let mut p = 0usize;
+    let method: &[u8] = match opts.method {
+        Some(m) => m,
+        None => if opts.head { b"HEAD" } else if opts.data.is_some() { b"POST" } else { b"GET" },
+    };
+    let ok = req_add(rb, &mut p, method)
+        && req_add(rb, &mut p, b" ")
+        && req_add(rb, &mut p, url.path)
+        && req_add(rb, &mut p, b" HTTP/1.0\r\nHost: ")
+        && req_add(rb, &mut p, url.host);
+    if !ok {
+        close_fd(fd);
+        out(b"curl: URL grande demais\n");
+        return (3, 0, 0);
+    }
+    if url.port != 80 {
+        let mut port_buf = [0u8; 6];
+        let mut q = 6usize;
+        let mut v = url.port as u32;
+        loop {
+            q -= 1;
+            port_buf[q] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 { break }
+        }
+        if !req_add(rb, &mut p, b":") || !req_add(rb, &mut p, &port_buf[q..]) {
+            close_fd(fd);
+            return (3, 0, 0);
+        }
+    }
+    if !req_add(rb, &mut p, b"\r\nUser-Agent: ferrite-curl/0.1\r\nAccept: */*\r\nConnection: close\r\n") {
+        close_fd(fd);
+        out(b"curl: URL grande demais\n");
+        return (3, 0, 0);
+    }
+    if let Some(d) = opts.data {
+        let mut len_buf = [0u8; 12];
+        let mut q = 12usize;
+        let mut v = d.len() as u32;
+        loop {
+            q -= 1;
+            len_buf[q] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 { break }
+        }
+        if !req_add(rb, &mut p, b"Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ")
+            || !req_add(rb, &mut p, &len_buf[q..])
+            || !req_add(rb, &mut p, b"\r\n")
+        {
+            close_fd(fd);
+            return (3, 0, 0);
+        }
+    }
+    if !req_add(rb, &mut p, b"\r\n") {
+        close_fd(fd);
+        return (3, 0, 0);
+    }
+    if let Some(d) = opts.data {
+        if !req_add(rb, &mut p, d) {
+            close_fd(fd);
+            out(b"curl: corpo grande demais (max 900 bytes)\n");
+            return (3, 0, 0);
+        }
+    }
+    fd_write(fd, &rb[..p]);
+
+    let io = io_buf();
+    let hb = hdr_buf();
+    let mut hlen = 0usize;
+    let mut done = false;
+    let mut status = 0i32;
+    let mut loc = 0usize;
+    loop {
+        if !poll_fd(fd, POLLIN, NET_TIMEOUT_MS) { break }
+        let n = read_fd(fd, io);
+        if n <= 0 { break }
+        let n = n as usize;
+        if done {
+            fd_write(out_fd, &io[..n]);
+            continue;
+        }
+        let mut i = 0;
+        while i < n {
+            if hlen < hb.len() {
+                hb[hlen] = io[i];
+                hlen += 1;
+            }
+            i += 1;
+            if hlen >= 4 && eq(&hb[hlen - 4..hlen], b"\r\n\r\n") {
+                done = true;
+                break;
+            }
+        }
+        if done {
+            status = http_status(&hb[..hlen]);
+            loc = http_location(&hb[..hlen]);
+            if opts.show_hdr { fd_write(out_fd, &hb[..hlen]) }
+            if i < n { fd_write(out_fd, &io[i..n]) }
+        }
+    }
+    close_fd(fd);
+    if !done {
+        out(b"curl: resposta sem cabecalho (timeout ou conexao perdida)\n");
+        return (8, 0, 0);
+    }
+    (0, status, loc)
+}
+
+fn cmd_curl(a: &[&[u8]]) -> i32 {
+    let mut opts = Opts { out_file: None, show_hdr: false, head: false, data: None, method: None, follow: false };
+    let mut url: Option<&[u8]> = None;
+    let mut i = 1;
+    while i < a.len() {
+        let w = a[i];
+        if eq(w, b"-o") {
+            i += 1;
+            if i >= a.len() { break }
+            opts.out_file = Some(a[i]);
+        } else if eq(w, b"-i") {
+            opts.show_hdr = true;
+        } else if eq(w, b"-I") {
+            opts.head = true;
+            opts.show_hdr = true;
+        } else if eq(w, b"-d") {
+            i += 1;
+            if i >= a.len() { break }
+            opts.data = Some(a[i]);
+        } else if eq(w, b"-X") {
+            i += 1;
+            if i >= a.len() { break }
+            opts.method = Some(a[i]);
+        } else if eq(w, b"-L") {
+            opts.follow = true;
+        } else if !w.is_empty() && w[0] == b'-' {
+            out(b"curl: opcao desconhecida ");
+            out(w);
+            out(b"\n");
+            return 2;
+        } else {
+            url = Some(w);
+        }
+        i += 1;
+    }
+    let target = match url {
+        Some(u) => u,
+        None => {
+            out(b"uso: curl [opcoes] http://HOST[:PORTA]/CAMINHO\n");
+            out(b"  -o ARQ  grava o corpo no arquivo   -i  inclui cabecalhos\n");
+            out(b"  -I      HEAD                       -d DADOS  POST\n");
+            out(b"  -X MET  metodo                     -L  segue Location\n");
+            out(b"sem TLS: https e' o proximo passo (nao ha pilha TLS no kernel)\n");
+            return 2;
+        }
+    };
+    let out_fd = match opts.out_file {
+        Some(f) => {
+            let fd = open_fd(f, O_WRONLY | O_CREAT | O_TRUNC);
+            if fd < 0 {
+                err(b"curl", f, fd);
+                return 23;
+            }
+            fd
+        }
+        None => unsafe { *core::ptr::addr_of!(OUT_FD) },
+    };
+    let mut cur = target;
+    let mut depth = 0u8;
+    let code = loop {
+        let u = match parse_url(cur) {
+            Some(u) => u,
+            None => {
+                out(b"curl: URL invalida (usa http://HOST/caminho)\n");
+                break 3;
+            }
+        };
+        let (code, status, loc) = http_fetch(&u, &opts, out_fd);
+        if code != 0 { break code }
+        if !opts.follow || depth == 3 || loc == 0 || !(300..400).contains(&status) { break 0 }
+        let lb = loc_buf();
+        if strip_prefix(&lb[..loc], b"http://").is_none() {
+            out(b"curl: Location relativo ignorado\n");
+            break 0;
+        }
+        cur = &lb[..loc];
+        depth += 1;
+    };
+    if opts.out_file.is_some() && out_fd != 1 { close_fd(out_fd) }
+    code
+}
+
 fn cmd_help(_a: &[&[u8]]) -> i32 {
+    out(b"operadores: > >> < |  (ex.: ls / | head -n 5, echo oi > /f)\n");
     out(b"comandos do initramfs:\n");
     let mut i = 0;
     while i < CMDS.len() {
@@ -764,6 +1953,11 @@ fn cmd_help(_a: &[&[u8]]) -> i32 {
         i += 1;
     }
     out(b"  q          sai do shell (tambem: exit)\n");
+    0
+}
+
+fn cmd_clear(_a: &[&[u8]]) -> i32 {
+    clear_screen();
     0
 }
 
@@ -864,7 +2058,7 @@ fn cmd_ls(a: &[&[u8]]) -> i32 {
 }
 
 fn cmd_cd(a: &[&[u8]]) -> i32 {
-    let path: &[u8] = if a.len() > 1 { a[1] } else { b"/" };
+    let path: &[u8] = if a.len() > 1 { a[1] } else { HOME_DIR };
     let p = match fill(path_a(), path) {
         Some(p) => p,
         None => {
@@ -895,11 +2089,37 @@ fn cmd_pwd(_a: &[&[u8]]) -> i32 {
     0
 }
 
-fn cmd_cat(a: &[&[u8]]) -> i32 {
-    if a.len() < 2 {
-        out(b"uso: cat ARQUIVO...\n");
-        return 1;
+/// Copies everything readable on `fd` to the current output.
+fn stream_fd(fd: i64) -> i32 {
+    let io = io_buf();
+    loop {
+        let n = unsafe { syscall3(SYS_READ, fd as u64, io.as_mut_ptr() as u64, io.len() as u64) };
+        if n < 0 { return 1 }
+        if n == 0 { return 0 }
+        out(&io[..n as usize]);
     }
+}
+
+/// Copies at most `want` lines of `fd` to the current output.
+fn head_fd(fd: i64, want: u64) -> i32 {
+    let io = io_buf();
+    let mut left = want;
+    loop {
+        let n = unsafe { syscall3(SYS_READ, fd as u64, io.as_mut_ptr() as u64, io.len() as u64) };
+        if n <= 0 { return 0 }
+        let n = n as usize;
+        let mut cut = 0;
+        while cut < n && left > 0 {
+            if io[cut] == b'\n' { left -= 1 }
+            cut += 1;
+        }
+        out(&io[..cut]);
+        if left == 0 { return 0 }
+    }
+}
+
+fn cmd_cat(a: &[&[u8]]) -> i32 {
+    if a.len() < 2 { return stream_fd(0) }
     let mut i = 1;
     while i < a.len() {
         if cat_file(a[i]) != 0 { return 1 }
@@ -919,10 +2139,7 @@ fn cmd_head(a: &[&[u8]]) -> i32 {
         want = parse_u64(a[2]);
         start = 3;
     }
-    if start >= a.len() {
-        out(b"uso: head [-n N] ARQUIVO...\n");
-        return 1;
-    }
+    if start >= a.len() { return head_fd(0, want) }
     let mut i = start;
     while i < a.len() {
         let fd = open_read(a[i]);
@@ -930,20 +2147,7 @@ fn cmd_head(a: &[&[u8]]) -> i32 {
             err(b"head", a[i], fd);
             return 1;
         }
-        let io = io_buf();
-        let mut left = want;
-        loop {
-            let n = unsafe { syscall3(SYS_READ, fd as u64, io.as_mut_ptr() as u64, io.len() as u64) };
-            if n <= 0 { break }
-            let n = n as usize;
-            let mut cut = 0;
-            while cut < n && left > 0 {
-                if io[cut] == b'\n' { left -= 1 }
-                cut += 1;
-            }
-            out(&io[..cut]);
-            if left == 0 { break }
-        }
+        head_fd(fd, want);
         close_fd(fd);
         i += 1;
     }
@@ -1089,6 +2293,34 @@ fn cmd_touch(a: &[&[u8]]) -> i32 {
             return 1;
         }
         close_fd(fd);
+        i += 1;
+    }
+    0
+}
+
+fn cmd_chmod(a: &[&[u8]]) -> i32 {
+    if a.len() < 3 {
+        out(b"uso: chmod MODO ARQUIVO...\n");
+        return 1;
+    }
+    let mode = match parse_octal(a[1]) {
+        Some(m) => m,
+        None => {
+            out(b"chmod: modo octal invalido\n");
+            return 1;
+        }
+    };
+    let mut i = 2;
+    while i < a.len() {
+        let ptr = match fill(path_a(), a[i]) {
+            Some(ptr) => ptr,
+            None => return 1,
+        };
+        let r = unsafe { syscall3(SYS_FCHMODAT, AT_FDCWD as u64, ptr as u64, mode as u64) };
+        if r < 0 {
+            err(b"chmod", a[i], r);
+            return 1;
+        }
         i += 1;
     }
     0
@@ -1555,16 +2787,19 @@ struct Entry {
 
 const CMDS: &[Entry] = &[
     Entry { name: b"help", run: cmd_help, help: b"lista os comandos" },
+    Entry { name: b"clear", run: cmd_clear, help: b"limpa a tela (Ctrl-L)" },
     Entry { name: b"ls", run: cmd_ls, help: b"lista diretorio (-l, -a)" },
     Entry { name: b"cd", run: cmd_cd, help: b"muda o diretorio atual" },
     Entry { name: b"pwd", run: cmd_pwd, help: b"diretorio atual" },
-    Entry { name: b"cat", run: cmd_cat, help: b"escreve arquivos na saida" },
+    Entry { name: b"cat", run: cmd_cat, help: b"escreve arquivos (ou stdin) na saida" },
     Entry { name: b"head", run: cmd_head, help: b"primeiras linhas (-n N)" },
+    Entry { name: b"curl", run: cmd_curl, help: b"baixa http:// (-o, -i, -I, -d, -X, -L)" },
     Entry { name: b"hexdump", run: cmd_hexdump, help: b"bytes em hexadecimal" },
     Entry { name: b"echo", run: cmd_echo, help: b"escreve argumentos (-n)" },
     Entry { name: b"touch", run: cmd_touch, help: b"cria arquivo vazio" },
     Entry { name: b"which", run: cmd_which, help: b"procura comando no PATH" },
     Entry { name: b"export", run: cmd_export, help: b"define PATH (export PATH=DIR:DIR)" },
+    Entry { name: b"chmod", run: cmd_chmod, help: b"muda permissoes (chmod 755 ARQ)" },
     Entry { name: b"mkdir", run: cmd_mkdir, help: b"cria diretorios" },
     Entry { name: b"rm", run: cmd_rm, help: b"remove arquivos" },
     Entry { name: b"rmdir", run: cmd_rmdir, help: b"remove diretorio vazio" },
@@ -1639,46 +2874,28 @@ pub extern "C" fn init_main() -> ! {
         // procfs is not mounted by the kernel for init; commands such as free,
         // ps and kmsg need it. Best effort: the shell still works without it.
         let _ = mount_fs(b"proc", b"/proc", b"proc");
+        setup_user_fs();
+        if let Some(p) = fill(path_a(), HOME_DIR) {
+            unsafe { syscall3(SYS_CHDIR, p as u64, 0, 0) };
+        }
         let _ = set_path(DEFAULT_PATH);
+        let _ = set_raw_mode();
 
         write_all(1, b"ferrite-init: hello from Linux ABI\n");
         write_all(1, b"ferrite-init: digite 'help' para os comandos\n");
 
         let line = line_buf();
         loop {
-            write_all(1, b"ferrite-init> ");
-            let mut fds = [PollFd { fd: 0, events: POLLIN, revents: 0 }];
-            if syscall3(SYS_POLL, fds.as_mut_ptr() as u64, 1, IDLE_MS as u64) <= 0 {
-                idle_exit();
-            }
-            if (*fds.as_ptr()).revents & POLLIN == 0 { continue }
-            let n = syscall3(SYS_READ, 0, line.as_mut_ptr() as u64, LINE_MAX as u64);
-            if n <= 0 { exit(0) }
-            let mut len = n as usize;
-            while len > 0 && (line[len - 1] == b'\n' || line[len - 1] == b'\r') { len -= 1 }
-            let mut argv: [&[u8]; MAX_ARGS] = [EMPTY; MAX_ARGS];
-            let argc = split(&line[..len], &mut argv);
-            if argc == 0 { continue }
-            if eq(argv[0], b"q") || eq(argv[0], b"exit") { exit(0) }
-            let mut known = false;
-            let mut i = 0;
-            while i < CMDS.len() {
-                if eq(argv[0], CMDS[i].name) {
-                    (CMDS[i].run)(&argv[..argc]);
-                    known = true;
-                    break;
-                }
-                i += 1;
-            }
-            if !known {
-                // Not a built-in: look it up along PATH and run it as a child.
-                if let Some(prog) = resolve(argv[0]) {
-                    run_program(prog, &argv[..argc]);
-                } else {
-                    out(argv[0]);
-                    out(b": comando nao encontrado (digite 'help')\n");
-                }
-            }
+            let n = readline(line);
+            if n < 0 { idle_exit() }
+            let len = n as usize;
+            let mut a = 0usize;
+            while a < len && (line[a] == b' ' || line[a] == b'\t') { a += 1 }
+            let mut b = len;
+            while b > a && (line[b - 1] == b' ' || line[b - 1] == b'\t') { b -= 1 }
+            if b == a { continue }
+            if eq(&line[a..b], b"q") || eq(&line[a..b], b"exit") { exit(0) }
+            run_line(&line[a..b]);
         }
     }
 }

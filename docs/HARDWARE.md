@@ -90,9 +90,24 @@ dumps por report do USB. Para ver esses dumps (diagnostico USB), acrescente
 regrave o pendrive; a linha de comando tambem pode ser trocada no boot pelo
 loader.
 
+Layout do teclado: o padrao e' US. Para o teclado brasileiro, acrescente
+`ferrite.kbd=abnt2` ao mesmo `CMDLINE.TXT`; PS/2 e USB HID usam a mesma
+tabela (`kernel/src/kbd.rs`, copiada do `br-abnt2.map`), com AltGr no terceiro
+nivel (`¹²³£¢¬§ªºµ°`), `ç`/`Ç`, `´`/`~`/`^` e as teclas `/ ?` e `\ |`.
+
+Rede: o `/init` tem `curl` para `http://` (sem TLS). Para a interface
+subir no boot, acrescente `ip=dhcp` ao `CMDLINE.TXT`; o DHCP grava o
+nameserver em `/etc/resolv.conf` e o `curl` resolve nomes sozinho. A placa do
+alvo e' Gigabit Intel (driver `igc`); no QEMU o teste usa `virtio-net-pci`.
+
 Limites conhecidos:
 
 - O ISO e' **somente UEFI** (nao ha entrada BIOS/CSM).
+- `curl` nao fala `https`: nao existe pilha TLS no kernel nem no initramfs.
+  Baixar de GitHub/GitLab exige o passo de TLS.
+- A fonte do fbcon cobre so' ASCII (`0x20..=0x7e`): com `ferrite.kbd=abnt2` as
+  teclas acentuadas chegam como bytes Latin-1 corretos no tty/serial, mas na
+  tela aparecem em branco ate' a fonte ganhar o bloco `0x80..0xff`.
 - No BIOS o caminho de entrada e' **PS/2** ("Legacy USB Support"): teclado e
   mouse USB so aparecem como teclado/mouse PS/2. No kernel o caminho e'
   **USB/EHCI** (a placa H61 so tem EHCI; dispositivos full-speed sao

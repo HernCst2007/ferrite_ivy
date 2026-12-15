@@ -12,27 +12,61 @@ existe marcado.
 
 ## Como funciona
 
-O console do kernel e' um TTY canonico com eco (`ICANON | ECHO`), entao o shell
-nao edita a linha: ele recebe a linha pronta (com `\n`) e o proprio kernel ja'
-mostrou o que foi digitado. O laco principal:
+O shell poe o console em modo cru (`TCGETS`/`TCSETS` com `lflag = 0`: sem
+`ICANON`, sem `ECHO`, sem `ISIG`) e edita a linha ele mesmo. O laco:
 
-1. escreve o prompt `ferrite-init> ` em `fd 1`;
-2. `poll(fd 0, 300 s)` -- sem entrada nesse tempo o shell sai com status 0
-   (o kernel desliga limpo);
-3. `read(fd 0)` devolve a linha inteira; `\n`/`\r` finais sao descartados;
-4. a linha e' cortada em palavras por espaco e tab (`MAX_ARGS = 8`), sem aspas;
-5. o primeiro nome e' procurado na tabela de embutidos; se nao for embutido,
-   e' procurado no `PATH` e executado como programa externo;
-6. nada e' impresso alem da saida do comando, para nao quebrar a linha ecoada.
+1. escreve o prompt `ferrite-init> `;
+2. le um byte por vez com `poll(fd 0, 300 s)` -- sem entrada nesse tempo o
+   shell sai com status 0 (o kernel desliga limpo);
+3. edita a linha em um buffer estatico (cursor, backspace, Delete, historico);
+4. no Enter, quebra a linha em estagios de pipeline e palavras (espaco/tab);
+5. `cd` e `export` rodam no proprio processo (mudam o estado do shell);
+   qualquer outro comando -- embutido ou externo -- roda em um filho
+   (`clone(SIGCHLD)`), com os `fd` 0/1 redirecionados quando pedido.
 
-`q` ou `exit` saem na hora. `help` lista os comandos.
+`q`, `exit` e Ctrl-D com a linha vazia saem na hora. `help` lista os comandos.
+
+### Teclas do editor
+
+| Tecla | Efeito |
+|---|---|
+| `Enter` | executa a linha |
+| `Backspace` (`^H`/`^?`) | apaga o caracter antes do cursor |
+| `Delete` (`ESC [ 3 ~`) | apaga o caracter no cursor |
+| `<- ` / `-> ` | move o cursor um caracter |
+| `Home` / `End` (`ESC [ H`/`F`, `^A`/`^E`) | inicio / fim da linha |
+| `^U` | apaga a linha inteira |
+| `^K` | apaga do cursor ate o fim |
+| `^W` | apaga a palavra antes do cursor |
+| `^C` | cancela a linha e volta ao prompt |
+| `^L` | limpa a tela (mesmo que `clear`) |
+| `seta cima` / `seta baixo` | historico (8 entradas de ate 128 bytes) |
+| `^D` | com a linha vazia, sai |
+
+O cursor so anda com `\b` e o redesenho usa "apaga e reescreve": nenhuma
+sequencia de escape ANSI vai para o log serial, que continua texto puro. Por
+isso `clear` limpa rolando `\n` (linhas do `TIOCGWINSZ`) em vez de `ESC[2J`.
+
+### Redirecionamento e pipes
+
+```
+ferrite-init> echo hi > /f          # cria/trunca
+ferrite-init> echo x >> /f          # anexa
+ferrite-init> cat < /f              # entrada padrao do filho
+ferrite-init> ls / | head -n 2      # pipe entre dois comandos
+```
+
+`>`, `>>` e `<` aceitam a forma separada (`> /f`) e a colada (`>/f`). Cada
+estagio do pipe roda em um filho: embutidos tambem, o que da semantica de
+subshell (`cd /proc | ...` nao muda o diretorio do shell). O pipe e' do kernel
+(`pipe2`/`dup3`), entao o leitor ve EOF quando o escritor fecha.
 
 ### Limites de sintaxe
 
-Nao ha pipes (`|`), redirecionamento (`>`, `<`, `2>&1`), `&&`/`;`, globbing
-(`*`), aspas, variaveis (`$HOME`) nem scripts. Os argumentos sao palavras
-literais e o maximo e' 8 por linha. Os buffers sao estaticos: linha de 512
-bytes, saida de 8 KiB por leitura, caminho de 512 bytes.
+Nao ha `&&`, `||`, `;`, `2>`, `<<`, globbing (`*`), aspas, variaveis
+(`$HOME`) nem scripts. Os argumentos sao palavras literais, no maximo 8 por
+comando e 4 estagios por pipeline. Buffers estaticos: linha de 512 bytes,
+saida de 8 KiB por leitura, caminho de 512 bytes.
 
 ## PATH e programas externos
 
@@ -57,9 +91,23 @@ ferrite-init> q
 ferrite-init> q
 ```
 
-abre um shell aninhado (o segundo prompt) e volta. Os binarios precisam ser
-ELF estaticos x86-64: o carregador do kernel nao roda script com `#!` neste
-ponto nem resolve bibliotecas compartilhadas.
+abre um shell aninhado (o segundo prompt) e volta.
+
+Scripts com `#!` funcionam: o `execve` do kernel le a primeira linha, resolve
+o interpretador e repassa o caminho do script como argumento (ate 4 niveis de
+recursao, `binfmt_script`). Como o initramfs so' tem `/bin/sh` (copia do
+`/init`), este e' o script util hoje:
+
+```
+ferrite-init> echo #!/bin/sh > /s
+ferrite-init> chmod 755 /s
+ferrite-init> /s
+ferrite-init: hello from Linux ABI
+```
+
+Binarios externos precisam ser ELF x86-64; ELF dinamico funciona se o
+`PT_INTERP` (`ld-linux`) existir no initramfs, e bibliotecas compartilhadas
+nao estao embutidas.
 
 ## Comandos embutidos
 
@@ -69,11 +117,13 @@ ponto nem resolve bibliotecas compartilhadas.
 | `ls` | `ls [-l] [-a] [CAMINHO]` | lista diretorio; `-l` mostra modo/tamanho; sem argumento usa `.` | `openat(O_DIRECTORY)`, `getdents64`, `fstatat` |
 | `cd` | `cd [CAMINHO]` | muda o diretorio corrente; sem argumento vai para `/` | `chdir` |
 | `pwd` | `pwd` | diretorio corrente | `getcwd` |
-| `cat` | `cat ARQUIVO...` | copia arquivos para a saida | `openat`, `read`, `close` |
-| `head` | `head [-n N] ARQUIVO...` | primeiras `N` linhas (10 por padrao) | `openat`, `read` |
+| `cat` | `cat [ARQUIVO...]` | copia arquivos (ou a entrada padrao) para a saida | `openat`, `read`, `close` |
+| `head` | `head [-n N] [ARQUIVO...]` | primeiras `N` linhas (10 por padrao), ou da entrada padrao | `openat`, `read` |
 | `hexdump` | `hexdump ARQUIVO...` | bytes em hexadecimal + ASCII | `openat`, `read` |
+| `curl` | `curl [-o ARQ] [-i] [-I] [-d DADOS] [-X MET] [-L] URL` | baixa `http://` (DNS proprio) | `socket`, `connect`, `sendto`, `recvfrom`, `poll` |
 | `echo` | `echo [-n] PALAVRA...` | escreve os argumentos; `-n` sem `\n` | `write` |
 | `touch` | `touch ARQUIVO...` | cria arquivo vazio (ou abre o existente) | `openat(O_CREAT)` |
+| `chmod` | `chmod MODO ARQUIVO...` | muda permissoes; `MODO` octal (`755`) | `fchmodat` |
 | `mkdir` | `mkdir DIRETORIO...` | cria diretorio (0755) | `mkdirat` |
 | `rm` | `rm ARQUIVO...` | remove arquivos | `unlinkat` |
 | `rmdir` | `rmdir DIRETORIO...` | remove diretorio vazio | `unlinkat(AT_REMOVEDIR)` |
@@ -91,6 +141,7 @@ ponto nem resolve bibliotecas compartilhadas.
 | `whoami` | `whoami` | usuario atual (uid 0 = `root`) | `getuid` |
 | `which` | `which COMANDO...` | procura o comando no `PATH` | `fstatat` |
 | `export` | `export` / `export PATH=DIR:DIR` | mostra/define o `PATH` | -- |
+| `clear` | `clear` | limpa a tela rolando linhas | `ioctl(TIOCGWINSZ)`, `write` |
 | `poweroff` | `poweroff` | desliga | `reboot(LINUX_REBOOT_CMD_POWER_OFF)` |
 | `reboot` | `reboot` | reinicia | `reboot(LINUX_REBOOT_CMD_RESTART)` |
 | `q` / `exit` | `q` | sai do shell | `exit_group` |
@@ -120,7 +171,7 @@ segundo plano, rede, alocador, libc).
 | `touch` | criar/atualizar data | `touch` |
 | `stat` | metadados | `stat` |
 | `ln` | links | nao (`linkat` existe no kernel, falta o comando) |
-| `chmod`, `chown` | permissoes/dono | nao (`fchmodat`/`fchownat` existem) |
+| `chmod`, `chown` | permissoes/dono | `chmod`; `chown` nao (`fchownat` existe) |
 | `find` | percorrer arvore | nao (tem `ls` recursivo so' como plano) |
 | `du` | uso por diretorio | nao |
 | `df` | uso do sistema de arquivos | `df` |
@@ -133,12 +184,12 @@ segundo plano, rede, alocador, libc).
 | Comando | Para que serve | aqui |
 |---|---|---|
 | `echo`, `printf` | escrever | `echo` |
-| `grep` | filtrar linhas | nao (precisa de pipe para uso real) |
+| `grep` | filtrar linhas | nao (o pipe ja' existe; falta o comando) |
 | `sed`, `awk` | transformar texto | nao |
 | `wc` | contar linhas/palavras/bytes | nao |
 | `sort`, `uniq`, `cut`, `tr` | ordenar/recortar | nao |
 | `less`, `more` | paginar | nao (o `cat`/`head` cobrem o essencial) |
-| `tee` | escrita dupla | nao |
+| `tee` | escrita dupla | nao (o `>` cobre o caso comum) |
 | `diff` | comparar | nao |
 
 ### Sistema e informacao
@@ -162,7 +213,7 @@ segundo plano, rede, alocador, libc).
 | `mount` | pontos montados | sim |
 | `sysctl` | ajustar kernel | nao |
 | `poweroff`, `reboot`, `halt` | desligar/reiniciar | `poweroff`, `reboot` |
-| `clear` | limpar tela | nao (falta controle de terminal) |
+| `clear` | limpar tela | `clear` (rolagem) |
 
 ### Processos e sessoes
 
@@ -179,15 +230,44 @@ segundo plano, rede, alocador, libc).
 
 ### Rede
 
-Nada implementado. `ping`, `ip`, `ifconfig`, `curl`, `wget`, `ss`, `nc`,
-`ssh`, `git` exigem pilha de rede e libc; o kernel ainda nao expoe sockets
-utilizaveis para um binario de usuario.
+O kernel expoe as syscalls de socket (`socket`, `connect`, `sendto`,
+`recvfrom`, `shutdown`, `getsockopt`) sobre a pilha smoltcp, e o `/init` usa
+isso para um cliente HTTP:
+
+```
+ferrite-init> curl -i http://example.com/ | head -n 4
+HTTP/1.1 200 OK
+...
+ferrite-init> curl -o /tmp/x http://10.0.2.2:8000/hello.txt
+ferrite-init> cat /tmp/x
+```
+
+| Comando | Para que serve | aqui |
+|---|---|---|
+| `curl` | baixar HTTP | `curl` (`-o`, `-i`, `-I`, `-d`, `-X`, `-L`) |
+| `wget` | baixar HTTP | nao (o `curl` cobre) |
+| `ping`, `ip`, `ifconfig` | diagnostico de rede | nao (o DHCP loga no boot) |
+| `nc`, `ss` | sockets avulsos | nao |
+| `ssh`, `git` | remoto/versionamento | nao (falta TLS e libc) |
+
+Para ter rede no initramfs, o boot precisa de `ip=dhcp` na linha de comando: o
+cliente DHCP do kernel configura a interface e grava o nameserver em
+`/etc/resolv.conf` (e em `/proc/net/pnp`). O `curl` le' esse arquivo e faz a
+consulta DNS pelo proprio socket UDP.
+
+Limites: **sem TLS**, entao so' `http://` (um `https://` e' recusado como URL
+invalida); sem proxy; sem `-u`/`-H`; um URL por vez; redirecionamento `-L` so'
+quando o `Location` e' absoluto; o corpo de `-d` cabe em 900 bytes e o
+cabecalho da resposta em 4 KiB.
 
 ### Editores
 
-`vi`, `nano`, `ed`, `sed -i`: nao. O console nao tem redesenho de linha nem
-sequencias de escape processadas, o que inviabiliza um editor de tela cheia
-hoje.
+`vi`, `nano`, `ed`, `sed -i`: nao. O fbcon do kernel implementa VT102
+(`ESC[2J`, `ESC[K`, posicionamento de cursor, alt-screen `1049`), mas o console
+entrega **o mesmo stream** para o fbcon e para o COM1: qualquer TUI escreveria
+escapes ANSI no log serial, o que a regra de pureza do projeto proibe. Falta um
+fan-out ciente do destino (fbcon cru, serial com texto puro) antes de rodar
+programas de tela cheia.
 
 ## Exemplos de sessao
 
