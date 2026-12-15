@@ -572,6 +572,16 @@ fn poll_locked(n: &mut Net, net_tok: &mut crate::sync::lock_order::LockToken<cra
                         crate::println!("inet: WARNING: DHCP lease has no router option; off-subnet DNS will fail");
                     }
                     let mut dns_list: Vec<Ipv4Address> = cfg.dns_servers.iter().copied().collect();
+                    if !dns_list.is_empty() && !dns_list.contains(&Ipv4Address::new(1, 1, 1, 1)) {
+                        // musl resolves A+AAAA in parallel against *all* configured
+                        // nameservers and fails the pair (EAI_AGAIN) if either query
+                        // goes unanswered/SERVFAIL. Home-router DNS proxies often
+                        // SERVFAIL or stall AAAA, which made every apk resolution
+                        // fail on bare metal while QEMU/SLIRP (well-behaved DNS)
+                        // passed. Race a public resolver alongside the lease's:
+                        // the first acceptable answer per query wins.
+                        dns_list.push(Ipv4Address::new(1, 1, 1, 1));
+                    }
                     if dns_list.is_empty() {
                         // DHCP sem option 6: gateway primeiro (on-subnet), depois publico.
                         if let Some(gw) = cfg.router { dns_list.push(gw); }
