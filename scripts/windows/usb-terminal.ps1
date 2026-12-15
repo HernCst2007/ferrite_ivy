@@ -28,7 +28,7 @@ function Check([string]$name, [bool]$ok, [string]$detail) {
 $log = Get-Content build\last-serial.log -Raw -ErrorAction SilentlyContinue
 if (-not $log) { $log = "" }
 Check "serial log captured" ($log.Length -gt 0) "no serial log"
-Check "typed line intact" ($log -match "ferrite-init> which sh") "the echoed line was broken"
+Check "typed line intact" ($log -match "ferrite-init .*which sh") "the echoed line was broken"
 Check "PATH resolved the command" ($log -match "/bin/sh") "which sh failed"
 Check "no mouse output" ($log -notmatch "mouse dx=") "the init still prints the mouse"
 Check "no per-report HID dump" ($log -notmatch "usb-ehci: hid dev=\d+ got=") "raw HID dumps on the console"

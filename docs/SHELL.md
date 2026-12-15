@@ -15,7 +15,7 @@ existe marcado.
 O shell poe o console em modo cru (`TCGETS`/`TCSETS` com `lflag = 0`: sem
 `ICANON`, sem `ECHO`, sem `ISIG`) e edita a linha ele mesmo. O laco:
 
-1. escreve o prompt `ferrite-init> `;
+1. escreve o prompt `ferrite-init /CAMINHO> ` (o diretorio atual via `getcwd`);
 2. le um byte por vez com `poll(fd 0, 300 s)` -- sem entrada nesse tempo o
    shell sai com status 0 (o kernel desliga limpo);
 3. edita a linha em um buffer estatico (cursor, backspace, Delete, historico);

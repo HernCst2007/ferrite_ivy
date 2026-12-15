@@ -1,6 +1,6 @@
 [workspace]
 members = ["kernel"]
-exclude = ["tools/ferrite-model"]
+exclude = ["tools/ferrite-model", "third_party/lz4_flex"]
 resolver = "3"
 
 [profile.dev]

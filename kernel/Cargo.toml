@@ -26,6 +26,7 @@ lockdep = []
 
 [dependencies]
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+lz4_flex = { path = "../third_party/lz4_flex", default-features = false, features = ["safe-encode", "safe-decode", "checked-decode"] }
 ruzstd = { version = "0.9.1", default-features = false, features = ["hash"] }
 smoltcp = { version = "0.14", default-features = false, features = ["alloc", "medium-ethernet", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "segmentation-offload", "async"] }
 
