@@ -138,8 +138,6 @@ const fn us_table() -> [Key; 128] {
     t[50] = k(b'm', b'M');
     t[51] = k(b',', b'<'); t[52] = k(b'.', b'>'); t[53] = k(b'/', b'?');
     t[57] = k(b' ', b' ');
-    // Tecla extra do ABNT2 (HID 0x87 -> KEY_RO): e' a '/' nos teclados BR.
-    t[89] = k(b'/', b'?');
     t
 }
 
@@ -173,7 +171,7 @@ const fn abnt2_table() -> [Key; 128] {
     t[33] = k(b'f', b'F'); t[34] = k(b'g', b'G'); t[35] = k(b'h', b'H');
     t[36] = k(b'j', b'J'); t[37] = k(b'k', b'K'); t[38] = k(b'l', b'L');
     t[39] = k(0xE7, 0xC7);          // ç / Ç
-    t[40] = k(b'^', 0xA8);          // ^ / diaeresis (a "'" do US e' aqui no BR)
+    t[40] = k(b'~', b'^');          // ~ / ^ (ABNT2 quote key)
     t[41] = k(b'\'', b'"');
     t[43] = k3(b']', b'}', 0xBA);   // º
     // Bottom letter row.

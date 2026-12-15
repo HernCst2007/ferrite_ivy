@@ -91,6 +91,7 @@ foreach ($k in (Get-ChildItem (Join-Path $apkDir "keys") -File)) {
 }
 Add-Cpio "etc/ssl/certs/ca-certificates.crt" 0x81A4 $apkCa
 Add-Cpio "etc/ssl/cert.pem" 0xA1FF ([Text.Encoding]::ASCII.GetBytes("certs/ca-certificates.crt"))
+Add-Cpio "etc/resolv.conf" 0xA1FF ([Text.Encoding]::ASCII.GetBytes("/proc/net/pnp"))
 Add-Cpio "etc/passwd" 0x81A4 ([Text.Encoding]::ASCII.GetBytes("root:x:0:0:root:/root:/bin/sh`n"))
 Add-Cpio "etc/group" 0x81A4 ([Text.Encoding]::ASCII.GetBytes("root:x:0:`n"))
 Add-Cpio "TRAILER!!!" 0 ([byte[]]@())

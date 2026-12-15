@@ -2,3 +2,8 @@ target/
 *.iso
 *.img
 build/
+
+# arquivos soltos do usuario
+Ps2-kbc.png
+ajustes-finais-na-asteria-v2-0-0.json
+rufus.com

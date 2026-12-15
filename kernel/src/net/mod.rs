@@ -9,6 +9,8 @@ pub mod netlink;
 mod netconsole;
 pub mod nic;
 #[allow(unsafe_code)]
+pub mod r8168;
+#[allow(unsafe_code)]
 pub mod virtio_net;
 
 use netlink::{AF_NETLINK, NetlinkRoute, Uevent};

@@ -24,7 +24,7 @@ mod kexec;
 mod klog;
 mod mm;
 mod net;
-pub use net::{igc, inet, nic, virtio_net};
+pub use net::{igc, inet, nic, r8168, virtio_net};
 mod pci;
 mod virtio;
 mod nv_rs;
