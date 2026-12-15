@@ -24,6 +24,9 @@ extern crate alloc;
 #[path = "../../kernel/src/usb/hid_parse.rs"]
 mod hid_parse;
 
+#[path = "../../kernel/src/usb/ehci_desc.rs"]
+mod ehci_desc;
+
 #[path = "../../kernel/src/fs/crc32.rs"]
 mod crc32;
 
@@ -221,6 +224,112 @@ fn igc_ring_index_wraparound_invariants() {
         let drain = used_now.min((step % 3) + 1);
         head = (head + drain) & (N - 1);
     }
+}
+
+// ---- 5. EHCI descriptor bit layout + HID endpoint interval ----
+
+#[test]
+fn ehci_qh_info1_endpoint_layout() {
+    let info1 = ehci_desc::qh_info1_intr(0x2a, 3, ehci_desc::SPEED_FULL, 8);
+    assert_eq!(info1 & 0x7f, 0x2a);              // device address
+    assert_eq!((info1 >> 8) & 0xf, 3);           // endpoint number
+    assert_eq!((info1 >> 12) & 0x3, 0);          // full speed
+    assert_eq!((info1 >> 14) & 1, 1);            // data toggle lives in the qTD
+    assert_eq!((info1 >> 16) & 0x7ff, 8);        // max packet size
+    assert_eq!((info1 >> 27) & 1, 0);            // not a control endpoint
+    assert_eq!((info1 >> 31) & 0xf, 0);          // NAK reload
+}
+
+#[test]
+fn ehci_qh_info2_split_masks_and_translator() {
+    let (s, c) = ehci_desc::split_masks(0);
+    let info2 = ehci_desc::qh_info2(5, 2, s, c);
+    assert_eq!(info2 & 0xff, ehci_desc::QH_SMASK_SPLIT);        // start split: microframe 0
+    assert_eq!((info2 >> 8) & 0xff, ehci_desc::QH_CMASK_SPLIT); // complete split: microframes 2..4
+    assert_eq!((info2 >> 16) & 0x7f, 5);        // hub address of the translator
+    assert_eq!((info2 >> 23) & 0x7f, 2);        // hub port
+    assert_eq!((info2 >> 30) & 0x3, 1);         // multiplier
+}
+
+#[test]
+fn ehci_split_masks_give_each_endpoint_its_own_microframe() {
+    let (s0, c0) = ehci_desc::split_masks(0);
+    let (s1, c1) = ehci_desc::split_masks(1);
+    assert_eq!(s0 & s1, 0);              // start splits in different microframes
+    assert_eq!(s0.count_ones(), 1);      // exactly one start split
+    assert_eq!(c0.count_ones(), 3);      // three complete splits
+    assert_eq!(c1.count_ones(), 3);
+    assert_eq!(c1 >> 1, 0x1c);           // microframes 3..5, after the start split
+}
+
+#[test]
+fn ehci_periodic_schedule_spreads_endpoints_over_frames() {
+    // The frame list has one entry per frame: two endpoints with the same
+    // period must not claim the same frame.
+    let (kperiod, kphase) = (8usize, 0usize);
+    let (mperiod, mphase) = (8usize, 1usize);
+    for f in 0..1024 {
+        let a = ehci_desc::scheduled_in(kperiod, kphase, f);
+        let b = ehci_desc::scheduled_in(mperiod, mphase, f);
+        assert!(!(a && b), "frame {} is claimed twice", f);
+    }
+    // A fast endpoint (period 1) shares frames with a slow one: those frames
+    // carry both queue heads, linked horizontally.
+    assert!(ehci_desc::scheduled_in(1, 0, 10));
+    assert!(ehci_desc::scheduled_in(kperiod, kphase, 8));
+    assert!(!ehci_desc::scheduled_in(kperiod, kphase, 9));
+}
+
+#[test]
+fn ehci_td_token_layout() {
+    let tok = ehci_desc::td_token(8, ehci_desc::PID_IN, true);
+    assert_eq!(tok & ehci_desc::QTD_ACTIVE, ehci_desc::QTD_ACTIVE);
+    assert_eq!((tok >> 16) & 0x7fff, 8);         // transfer length
+    assert_eq!((tok >> 8) & 0x3, ehci_desc::PID_IN);
+    assert_eq!(tok & ehci_desc::QTD_TOGGLE, ehci_desc::QTD_TOGGLE);
+}
+
+#[test]
+fn ehci_interval_frames_conversion() {
+    // Full/low speed: bInterval is already in milliseconds (one frame each).
+    assert_eq!(ehci_desc::interval_frames(ehci_desc::SPEED_FULL, 10), 10);
+    assert_eq!(ehci_desc::interval_frames(ehci_desc::SPEED_FULL, 0), 1);
+    assert_eq!(ehci_desc::interval_frames(ehci_desc::SPEED_LOW, 7), 7);
+    // High speed: bInterval is 2^(n-1) microframes and a frame is 8 of them.
+    assert_eq!(ehci_desc::interval_frames(ehci_desc::SPEED_HIGH, 4), 1);    // 8 microframes
+    assert_eq!(ehci_desc::interval_frames(ehci_desc::SPEED_HIGH, 7), 8);    // 64 microframes
+    assert_eq!(ehci_desc::interval_frames(ehci_desc::SPEED_HIGH, 1), 1);    // sub-frame
+    assert_eq!(ehci_desc::interval_frames(ehci_desc::SPEED_HIGH, 16), 1024); // clamped to the list
+}
+
+#[test]
+fn hid_interface_endpoint_interval() {
+    // Configuration descriptor with one boot keyboard interface and an
+    // interrupt IN endpoint with bInterval = 10 ms.
+    let cfg: &[u8] = &[
+        0x09, 0x02, 0x19, 0x00, 0x01, 0x01, 0x00, 0x80, 0x32,
+        0x09, 0x04, 0x00, 0x00, 0x01, 0x03, 0x01, 0x01, 0x00,
+        0x07, 0x05, 0x81, 0x03, 0x08, 0x00, 0x0a,
+    ];
+    let ifaces = hid_parse::parse_hid_interfaces(cfg);
+    assert_eq!(ifaces.len(), 1);
+    assert_eq!(ifaces[0].ep, 1);
+    assert_eq!(ifaces[0].max_pkt, 8);
+    assert_eq!(ifaces[0].interval, 10);
+}
+
+#[test]
+fn hid_boot_keyboard_payload_strips_the_report_id_only_when_it_is_there() {
+    // Boot protocol: eight bytes, no report ID. The first byte holds the
+    // modifiers and may have the same value as the report ID.
+    let boot = [0x01u8, 0x00, 0x04, 0, 0, 0, 0, 0];
+    assert_eq!(hid_parse::boot_keyboard_payload(&boot, Some(1)), &boot[..]);
+    // Report protocol: the report ID comes first, one byte before the boot
+    // report.
+    let numbered = [0x01u8, 0x00, 0x00, 0x04, 0, 0, 0, 0, 0];
+    assert_eq!(hid_parse::boot_keyboard_payload(&numbered, Some(1)), &numbered[1..]);
+    // No report ID: the report is the payload.
+    assert_eq!(hid_parse::boot_keyboard_payload(&boot, None), &boot[..]);
 }
 EOF
 

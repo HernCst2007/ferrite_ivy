@@ -283,6 +283,15 @@ pub fn parse_mouse_report_desc(desc: &[u8]) -> Option<MouseLayout> {
     None
 }
 
+/// Payload of a boot keyboard report: a numbered report starts with the
+/// report ID and is one byte longer than the boot report, which has none.
+pub fn boot_keyboard_payload(raw: &[u8], rid: Option<u8>) -> &[u8] {
+    match rid {
+        Some(id) if raw.len() > 8 && raw[0] == id => &raw[1..],
+        _ => raw,
+    }
+}
+
 /// A HID interface found in a USB configuration descriptor.
 pub(crate) struct HidInterface {
     /// Interface number.
@@ -295,6 +304,8 @@ pub(crate) struct HidInterface {
     pub(crate) ep: u8,
     /// Endpoint max packet size.
     pub(crate) max_pkt: u16,
+    /// Endpoint polling interval (bInterval).
+    pub(crate) interval: u8,
     /// HID report descriptor length (0 = unknown).
     pub(crate) rdesc_len: u16,
 }
@@ -319,6 +330,7 @@ pub(crate) fn parse_hid_interfaces(config: &[u8]) -> Vec<HidInterface> {
                         protocol: config[i + 7],
                         ep: 0,
                         max_pkt: 0,
+                        interval: 0,
                         rdesc_len: 0,
                     });
                 }
@@ -337,6 +349,7 @@ pub(crate) fn parse_hid_interfaces(config: &[u8]) -> Vec<HidInterface> {
                     if len >= 7 && config[i + 2] & 0x80 != 0 && config[i + 3] & 3 == 3 {
                         iface.ep = config[i + 2] & 0x0f;
                         iface.max_pkt = u16::from_le_bytes([config[i + 4], config[i + 5]]);
+                        iface.interval = config[i + 6];
                     }
                 }
             }

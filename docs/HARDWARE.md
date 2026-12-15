@@ -72,16 +72,22 @@ O que funciona:
   (fbcon) e no serial. O `/init` ecoa cada linha (`ferrite-init: got: hi`).
 - **Mouse PS/2**: vira um evdev (`/dev/input/eventN`, `PS/2 Generic Mouse`) e o
   `/init` imprime `mouse dx=.. dy=.. btn=..` a cada evento.
+- **Teclado e mouse USB (EHCI)**: o driver em `kernel/src/usb/ehci.rs` agenda o
+  endpoint de interrupcao de cada HID na lista periodica do EHCI (splits para
+  dispositivos full-speed atras do transaction translator do hub) e alimenta o
+  `evdev` (`EHCI HID Keyboard`, `EHCI HID Mouse`); validado no QEMU com
+  `usb-kbd`/`usb-mouse`.
 - **Boot sem ninguem digitando**: apos 30 s sem entrada o `/init` sai com
   status 0 e o kernel desliga limpo (`QEMU_EXIT=1`).
 
 Limites conhecidos:
 
 - O ISO e' **somente UEFI** (nao ha entrada BIOS/CSM).
-- O caminho de entrada e' **PS/2**: teclado e mouse USB so funcionam se o BIOS
-  exposes-los via "Legacy USB Support" (emulacao i8042). A placa H61 deste
-  projeto so tem EHCI, e o kernel ainda nao tem driver EHCI - o proximo
-  passo seria esse driver, ou um teclado/mouse PS/2 fisico.
+- No BIOS o caminho de entrada e' **PS/2** ("Legacy USB Support"): teclado e
+  mouse USB so aparecem como teclado/mouse PS/2. No kernel o caminho e'
+  **USB/EHCI** (a placa H61 so tem EHCI; dispositivos full-speed sao
+  alcancados por splits atras do transaction translator do hub RMH). A
+  validacao no hardware real (H61 + RMH) ainda esta pendente.
 - O `screendump` do QEMU mostra o console do firmware: depois do loader mudar
   o modo GOP, o kernel escreve no framebuffer linear (2560x1600 no QEMU), que
   o `screendump` do QEMU nao captura.

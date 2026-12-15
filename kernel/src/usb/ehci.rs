@@ -4,16 +4,19 @@
 //! controllers are EHCI, and the full/low-speed devices sit behind the
 //! integrated Rate Matching Hub. They are reached through that hub's
 //! transaction translator (split transactions in the queue head) and their
-//! HID reports are polled with GET_REPORT, since the kernel has no interrupt
-//! routing for USB.
+//! HID reports arrive on the interrupt endpoint, scheduled in the periodic
+//! list, like the Windows HID stack does.
 
 use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use super::ehci_desc::*;
 use super::hid;
-use super::hid_parse::{parse_hid_interfaces, parse_mouse_report_desc, HidInterface, MouseLayout};
-use super::Pool;
-use crate::mm::p2v;
+use super::hid_parse::{
+    boot_keyboard_payload, parse_hid_interfaces, parse_mouse_report_desc, HidInterface, MouseLayout,
+};
+use super::{Pool, DMA_MAX_PFN};
+use crate::mm::{frame, p2v};
 use crate::pci::Dev;
 use crate::sync::SpinLock;
 
@@ -35,6 +38,8 @@ const PORTSC1: u64 = 0x44;
 // USBCMD bits.
 const CMD_RUN: u32 = 1 << 0;
 const CMD_RESET: u32 = 1 << 1;
+/// Periodic schedule enable.
+const CMD_PSC: u32 = 1 << 4;
 const CMD_ASE: u32 = 1 << 5;
 /// Interrupt on async advance doorbell: the controller acknowledges it once it
 /// has walked past the current queue heads.
@@ -57,42 +62,6 @@ const PORT_OWNER: u32 = 1 << 13;
 /// Write-1-to-clear change bits: never write them back as 0.
 const PORT_RWC: u32 = PORT_CSC | PORT_PEC | PORT_OCC;
 
-// qTD token: status in the low byte, then PID, C_ERR, length and toggle.
-const QTD_ACTIVE: u32 = 1 << 7;
-const QTD_HALT: u32 = 1 << 6;
-const QTD_DBE: u32 = 1 << 5;
-const QTD_BABBLE: u32 = 1 << 4;
-const QTD_XACT: u32 = 1 << 3;
-const QTD_ERROR: u32 = QTD_HALT | QTD_DBE | QTD_BABBLE | QTD_XACT;
-const QTD_CERR: u32 = 3 << 10;
-const QTD_TOGGLE: u32 = 1 << 31;
-/// End of list marker for qTD/QH pointers.
-const LIST_END: u32 = 1;
-/// Queue head link type tag (bits 2:1).
-const QH_TYPE: u32 = 1 << 1;
-
-// PID codes placed in the qTD token (EHCI Table 3-16).
-const PID_OUT: u32 = 0;
-const PID_IN: u32 = 1;
-const PID_SETUP: u32 = 2;
-
-// Queue head info1 fields (EHCI 3.6.2).
-const QH_CONTROL_EP: u32 = 1 << 27;
-const QH_HEAD: u32 = 1 << 15;
-const QH_TOGGLE_CTL: u32 = 1 << 14;
-const QH_HIGH_SPEED: u32 = 2 << 12;
-const QH_LOW_SPEED: u32 = 1 << 12;
-/// Transaction translator multiplier (info2 bits 31:30).
-const QH_MULT_1: u32 = 1 << 30;
-/// NAK counter reload used for high-speed queues.
-const QH_RL_HS: u32 = 4 << 28;
-
-/// USB speed of an enumerated device: 0 full, 1 low, 2 high.
-type Speed = u8;
-const SPEED_FULL: Speed = 0;
-const SPEED_LOW: Speed = 1;
-const SPEED_HIGH: Speed = 2;
-
 /// Control transfer timeout.
 const CTRL_TIMEOUT_NS: u64 = 2_000_000_000;
 
@@ -114,13 +83,12 @@ const MAX_RDESC: usize = 256;
 /// Hub port reset timeout.
 const HUB_RESET_TIMEOUT_NS: u64 = 2_000_000_000;
 const MAX_HUB_DEPTH: u8 = 4;
-/// HID poll interval.
-const POLL_NS: u64 = 10_000_000;
-/// Per-device GET_REPORT budget: an idle device holds the request with NAKs,
-/// so the whole poll interval must not be spent on one pipe.
-const POLL_TIMEOUT_NS: u64 = 3_000_000;
-/// Consecutive GET_REPORT failures before a HID pipe is given up.
-const HID_FAILS: u32 = 20;
+/// HID poll interval: the interrupt endpoints are read from here.
+const POLL_NS: u64 = 2_000_000;
+/// Longest period between two polls of an interrupt endpoint, in frames. A
+/// device that asks for less frequent polls is polled anyway: the latency of
+/// the keyboard matters more than the bus traffic.
+const MAX_PERIOD_FRAMES: usize = 10;
 
 /// An EHCI transfer descriptor. The first eight dwords are EHCI 3.5; when
 /// HCCPARAMS advertises 64-bit addressing (this PCH does) the controller reads
@@ -164,18 +132,50 @@ struct Device {
     tt: Option<(u8, u8)>,
 }
 
-/// A HID interface whose reports are polled with GET_REPORT.
+/// The EHCI structures of a scheduled interrupt endpoint.
+#[derive(Clone, Copy)]
+struct IntPipe {
+    /// Queue head (physical address).
+    qh: u32,
+    /// Transfer descriptor (physical address).
+    qtd: u32,
+    /// Data buffer (physical address).
+    buf: u32,
+    /// Virtual address of the data buffer.
+    buf_va: u64,
+    /// Endpoint max packet size.
+    maxpkt: usize,
+}
+
+/// An interrupt endpoint in the periodic schedule.
+struct Sched {
+    /// Queue head (physical address).
+    qh: u32,
+    /// Poll period the device asked for, in frames.
+    want: usize,
+    /// Frame offset inside the period: every endpoint gets its own, so two
+    /// endpoints never claim the same frame of the periodic list.
+    phase: usize,
+}
+
+/// A HID interface whose reports arrive on its interrupt endpoint.
 struct HidPipe {
     key: u32,
     dev: Device,
-    iface: u8,
     kind: Kind,
+    intr: IntPipe,
+    /// Report ID the keyboard's descriptor numbers its reports with.
+    kbd_rid: Option<u8>,
+    /// Remaining raw report dumps (diagnostics).
+    dumps: u32,
+    /// Consecutive transfer errors.
     fails: u32,
 }
 
+#[derive(Clone, Copy)]
 enum Kind {
     Keyboard,
-    Mouse(MouseLayout),
+    Mouse,
 }
 
 /// An EHCI controller.
@@ -186,8 +186,14 @@ pub struct Ehci {
     ports: usize,
     /// Shared control queue head (physical address).
     ctrl_qh: u32,
+    /// Periodic frame list (physical address of 1024 entries).
+    periodic: u32,
     /// Control transfer descriptors and data buffers.
     pool: SpinLock<Pool>,
+    /// Queue heads, descriptors and buffers of the interrupt endpoints.
+    int_pool: SpinLock<Pool>,
+    /// Interrupt endpoints in the periodic schedule.
+    sched: SpinLock<Vec<Sched>>,
     /// HID transport discriminator of this controller (unique per controller).
     transport: u32,
     /// Next USB address to hand out.
@@ -248,13 +254,20 @@ fn qh_init(qh: u32, next: u32, info1: u32) {
     }
 }
 
-/// Encodes a qTD token: transfer length, PID, DATA toggle and active status.
-fn td_token(len: usize, pid: u32, toggle: bool) -> u32 {
-    ((len as u32) & 0x7fff) << 16
-        | (if toggle { QTD_TOGGLE } else { 0 })
-        | QTD_CERR
-        | (pid << 8)
-        | QTD_ACTIVE
+/// Writes a queue head for the periodic schedule: a single qTD, no chaining.
+fn qh_init_periodic(qh: u32, info1: u32, info2: u32, qtd: u32) {
+    let hw = p2v(qh as u64) as *mut Qh;
+    unsafe {
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*hw).next), LIST_END);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*hw).info1), info1);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*hw).info2), info2);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*hw).current), 0);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*hw).qtd_next), qtd);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*hw).alt_next), LIST_END);
+        // A halted queue head blocks the schedule.
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*hw).token), 0);
+    }
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 fn delay_ms(ms: u64) {
@@ -435,7 +448,7 @@ impl Ehci {
             core::ptr::write_volatile(core::ptr::addr_of_mut!((*hw).token), QTD_HALT);
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        self.w32(USBCMD, CMD_RUN | CMD_ASE | CMD_IAAD);
+        self.w32(USBCMD, CMD_RUN | CMD_ASE | CMD_PSC | CMD_IAAD);
         let deadline = crate::time::now() + 100_000_000;
         while self.r32(USBSTS) & STS_IAA == 0 {
             if crate::time::now() >= deadline {
@@ -445,7 +458,7 @@ impl Ehci {
             core::hint::spin_loop();
         }
         self.w32(USBSTS, STS_IAA);
-        self.w32(USBCMD, CMD_RUN | CMD_ASE);
+        self.w32(USBCMD, CMD_RUN | CMD_ASE | CMD_PSC);
     }
 
     /// Reads descriptors and configures a device sitting at address 0 behind
@@ -606,23 +619,39 @@ impl Ehci {
         }
     }
 
-    /// Creates the input devices and polled pipes of a HID interface.
+    /// Creates the input devices and schedules the interrupt endpoints of a
+    /// HID interface.
     fn attach_hid(&self, dev: &Device, vid: u16, pid: u16, config: &[u8]) {
         for iface in parse_hid_interfaces(config) {
             if iface.ep == 0 { continue }
             match iface.protocol {
                 // Boot keyboard (protocol 1) and boot mouse (protocol 2).
                 1 => {
-                    self.set_protocol(dev, iface.number, 0);
+                    // A keyboard may number its reports: the report then starts
+                    // with the ID byte. The report descriptor says which ID it
+                    // is (the Windows HID stack reads the descriptor for the
+                    // same reason).
+                    let kbd_rid = self.keyboard_report_id(dev, &iface);
+                    if kbd_rid.is_none() {
+                        // No descriptor: the device only speaks the boot
+                        // protocol, whose report has no ID byte.
+                        self.set_protocol(dev, iface.number, 0);
+                    }
+                    // The device reports only when something changes.
+                    self.set_idle(dev, iface.number);
                     let key = hid::hid_key(self.transport, dev.addr, iface.ep);
                     let phys = format!("usb-ehci-{}/input{}", dev.addr, iface.number);
                     if hid::keyboard_device(key, "EHCI HID Keyboard".into(), phys, vid, pid).is_none() { continue }
+                    let Some(intr) = self.schedule_interrupt(dev, &iface) else {
+                        crate::println!("usb-ehci: dev {}: cannot schedule the keyboard endpoint", dev.addr);
+                        continue;
+                    };
                     self.hid.lock().push(HidPipe {
-                        key, dev: *dev, iface: iface.number, kind: Kind::Keyboard, fails: 0,
+                        key, dev: *dev, kind: Kind::Keyboard, intr, kbd_rid, dumps: 32, fails: 0,
                     });
                     crate::println!(
-                        "usb-ehci: hid keyboard dev={} ep={} maxpkt={} speed={}",
-                        dev.addr, iface.ep, iface.max_pkt, dev.speed
+                        "usb-ehci: hid keyboard dev={} ep={} maxpkt={} speed={} rid={:?} interval={}ms",
+                        dev.addr, iface.ep, iface.max_pkt, dev.speed, kbd_rid, iface.interval
                     );
                 }
                 2 => {
@@ -630,15 +659,21 @@ impl Ehci {
                         crate::println!("usb-ehci: dev {}: HID mouse report descriptor not understood", dev.addr);
                         continue;
                     };
+                    let rid = layout.report_id;
+                    self.set_idle(dev, iface.number);
                     let key = hid::hid_key(self.transport, dev.addr, iface.ep);
                     let phys = format!("usb-ehci-{}/input{}", dev.addr, iface.number);
                     if hid::mouse_device(key, "EHCI HID Mouse".into(), phys, vid, pid, layout).is_none() { continue }
+                    let Some(intr) = self.schedule_interrupt(dev, &iface) else {
+                        crate::println!("usb-ehci: dev {}: cannot schedule the mouse endpoint", dev.addr);
+                        continue;
+                    };
                     self.hid.lock().push(HidPipe {
-                        key, dev: *dev, iface: iface.number, kind: Kind::Mouse(layout), fails: 0,
+                        key, dev: *dev, kind: Kind::Mouse, intr, kbd_rid: None, dumps: 16, fails: 0,
                     });
                     crate::println!(
-                        "usb-ehci: hid mouse dev={} ep={} maxpkt={} speed={} rid={:?}",
-                        dev.addr, iface.ep, iface.max_pkt, dev.speed, layout.report_id
+                        "usb-ehci: hid mouse dev={} ep={} maxpkt={} speed={} rid={:?} interval={}ms",
+                        dev.addr, iface.ep, iface.max_pkt, dev.speed, rid, iface.interval
                     );
                 }
                 other => crate::println!(
@@ -646,6 +681,31 @@ impl Ehci {
                 ),
             }
         }
+    }
+
+    /// Reads the report descriptor of a keyboard and returns the report ID its
+    /// reports are numbered with, if any.
+    fn keyboard_report_id(&self, dev: &Device, iface: &HidInterface) -> Option<u8> {
+        if iface.rdesc_len == 0 { return None }
+        let req = (iface.rdesc_len as usize).min(MAX_RDESC);
+        let mut rdesc = alloc::vec![0u8; req];
+        let setup = [
+            0x81, 0x06, 0x00, 0x22, iface.number, 0x00,
+            req as u8, (req >> 8) as u8,
+        ];
+        let got = self.control(dev, &setup, true, &mut rdesc).ok()?;
+        crate::println!(
+            "usb-ehci: keyboard rdesc {} bytes: {:02x?}", got, &rdesc[..got.min(32)]
+        );
+        // Report ID items (0x85) name the report.
+        let mut i = 0usize;
+        while i + 1 < got {
+            let prefix = rdesc[i];
+            if prefix == 0x85 { return Some(rdesc[i + 1]) }
+            let size = match prefix & 0x03 { 0 => 0, 1 => 1, 2 => 2, _ => 4 };
+            i += 1 + size;
+        }
+        None
     }
 
     /// Parses the report descriptor; falls back to the boot layout.
@@ -674,53 +734,161 @@ impl Ehci {
         let _ = self.control(dev, &setup, false, &mut []);
     }
 
-    /// Polls every HID interface with GET_REPORT(INPUT).
+    /// SET_IDLE(0): the device reports only when something changes.
+    fn set_idle(&self, dev: &Device, iface: u8) {
+        let setup = [0x21, 0x0A, 0x00, 0x00, iface, 0x00, 0x00, 0x00];
+        let _ = self.control(dev, &setup, false, &mut []);
+    }
+
+    /// Schedules the interrupt IN endpoint of a HID interface in the periodic
+    /// list.
+    ///
+    /// The frame list holds one queue head per frame, so every endpoint gets
+    /// its own phase: without it the second endpoint would overwrite the
+    /// first one in the list and starve it.
+    ///
+    /// Full- and low-speed devices sit behind the hub's transaction
+    /// translator and are reached with split transactions: the start split
+    /// goes out in the microframe of the phase and the complete split in the
+    /// three microframes after it (EHCI 4.12.2.1).
+    fn schedule_interrupt(&self, dev: &Device, iface: &HidInterface) -> Option<IntPipe> {
+        let maxpkt = (iface.max_pkt as usize).clamp(1, MAX_REPORT);
+        let (qh, qtd, buf, buf_va) = {
+            let mut pool = self.int_pool.lock();
+            let (qh, _) = pool.alloc(128, 32)?;
+            let (qtd, _) = pool.alloc(64, 32)?;
+            let (buf, buf_va) = pool.alloc(maxpkt, 32)?;
+            (qh, qtd, buf, buf_va)
+        };
+
+        // The qTD stays linked: a short packet retires it through the
+        // alternate pointer, which points back to the qTD itself.
+        qtd_write(qtd, LIST_END, qtd, td_token(maxpkt, PID_IN, false), buf);
+        let (hub, port) = dev.tt.unwrap_or((0, 0));
+        let want = interval_frames(dev.speed, iface.interval);
+        let (phase, smask, cmask) = {
+            let mut sched = self.sched.lock();
+            let phase = sched.len();
+            let (smask, cmask) = if dev.speed == SPEED_HIGH {
+                (1, 0)
+            } else {
+                split_masks((phase % 4) as u8)
+            };
+            qh_init_periodic(
+                qh,
+                qh_info1_intr(dev.addr, iface.ep, dev.speed, maxpkt),
+                qh_info2(hub, port, smask, cmask),
+                qtd,
+            );
+            sched.push(Sched { qh, want, phase });
+            (phase, smask, cmask)
+        };
+        self.rebuild_periodic();
+        crate::println!(
+            "usb-ehci: intr dev={} ep={} qh={:#x} qtd={:#x} buf={:#x} maxpkt={} info1={:#010x} info2={:#010x} want={} phase={}",
+            dev.addr, iface.ep, qh, qtd, buf, maxpkt,
+            qh_info1_intr(dev.addr, iface.ep, dev.speed, maxpkt),
+            qh_info2(hub, port, smask, cmask),
+            want, phase,
+        );
+        Some(IntPipe { qh, qtd, buf, buf_va, maxpkt })
+    }
+
+    /// Writes the periodic frame list: every endpoint is polled once per
+    /// period, in the frames of its own phase.
+    fn rebuild_periodic(&self) {
+        let sched = self.sched.lock();
+        let n = sched.len();
+        if n == 0 { return }
+        // All endpoints share the slowest period asked for and the phases
+        // keep them apart. Polling faster than asked for is harmless (the
+        // device just NAKs), polling slower would add latency.
+        let period = sched.iter().map(|s| s.want).max().unwrap_or(1)
+            .min(MAX_PERIOD_FRAMES).max(n).min(FRAMES);
+        let fl = p2v(self.periodic as u64) as *mut u32;
+        for f in 0..FRAMES {
+            unsafe { core::ptr::write_volatile(fl.add(f), LIST_END) };
+        }
+        for s in sched.iter() {
+            for f in 0..FRAMES {
+                if scheduled_in(period, s.phase, f) {
+                    unsafe { core::ptr::write_volatile(fl.add(f), s.qh | QH_TYPE) };
+                }
+            }
+        }
+        crate::println!("usb-ehci: periodic period={} frames, {} endpoints", period, n);
+    }
+
+    /// Takes the report the interrupt endpoint received, if any, and re-arms
+    /// the endpoint for the next one.
+    fn poll_interrupt(&self, pipe: &mut HidPipe) -> Option<usize> {
+        let token = qtd_token(pipe.intr.qtd);
+        if token & QTD_ACTIVE != 0 { return None; }
+        let remaining = ((token >> 16) & 0x7fff) as usize;
+        let got = pipe.intr.maxpkt.saturating_sub(remaining);
+        let toggle = token & QTD_TOGGLE != 0;
+        if pipe.dumps > 0 {
+            crate::println!(
+                "usb-ehci: hid dev={} complete token={:#010x} got={}",
+                pipe.dev.addr, token, got
+            );
+        }
+        let failed = token & QTD_ERROR != 0;
+        if failed {
+            pipe.fails += 1;
+            if pipe.fails == 1 || pipe.fails % 100 == 0 {
+                crate::println!(
+                    "usb-ehci: hid dev={} interrupt error status={:#010x}",
+                    pipe.dev.addr, token
+                );
+            }
+        } else {
+            pipe.fails = 0;
+        }
+        // Re-arm: the data toggle the controller left behind is the one the
+        // next transaction uses.
+        qtd_write(
+            pipe.intr.qtd,
+            LIST_END,
+            pipe.intr.qtd,
+            td_token(pipe.intr.maxpkt, PID_IN, toggle),
+            pipe.intr.buf,
+        );
+        let hw = p2v(pipe.intr.qh as u64) as *mut Qh;
+        unsafe {
+            core::ptr::write_volatile(core::ptr::addr_of_mut!((*hw).qtd_next), pipe.intr.qtd);
+        }
+        if failed || got == 0 { return None }
+        Some(got)
+    }
+
+    /// Reads the reports the HID interrupt endpoints received.
     fn poll_hid(&self) {
         let mut pipes = self.hid.lock();
         for pipe in pipes.iter_mut() {
-            if pipe.fails >= HID_FAILS { continue }
-            let rid = match pipe.kind {
-                Kind::Mouse(layout) => layout.report_id,
-                Kind::Keyboard => None,
-            };
-            let len = if rid.is_none() && matches!(pipe.kind, Kind::Keyboard) { 8 } else { MAX_REPORT };
-            let mut buf = [0u8; MAX_REPORT];
-            let setup = [
-                0xA1, 0x01, 0x01, rid.unwrap_or(0), pipe.iface, 0x00,
-                len as u8, 0x00,
-            ];
-            let got = match self.control_timed(&pipe.dev, &setup, true, &mut buf[..len], POLL_TIMEOUT_NS) {
-                Ok(n) => n,
-                // A device may hold an input report until there is new data,
-                // so an idle mouse is not a failing pipe.
-                Err(CtrlErr::Timeout) => continue,
-                Err(CtrlErr::Failed) => {
-                    pipe.fails += 1;
-                    if pipe.fails == HID_FAILS {
-                        crate::println!(
-                            "usb-ehci: hid dev {}: GET_REPORT keeps failing, poll stopped",
-                            pipe.dev.addr
-                        );
-                    }
-                    continue;
-                }
-            };
-            pipe.fails = 0;
-            match &pipe.kind {
+            let Some(got) = self.poll_interrupt(pipe) else { continue };
+            let raw = unsafe { core::slice::from_raw_parts(pipe.intr.buf_va as *const u8, got) };
+            if pipe.dumps > 0 {
+                pipe.dumps -= 1;
+                crate::println!(
+                    "usb-ehci: hid dev={} got={} raw={:02x?}",
+                    pipe.dev.addr, got, raw
+                );
+            }
+            match pipe.kind {
                 Kind::Keyboard => {
-                    if got >= 8 { hid::feed_report(pipe.key, &buf[..8]) }
-                }
-                Kind::Mouse(layout) => match layout.report_id {
-                    // GET_REPORT answers without the report ID byte.
-                    Some(id) if got > 0 && buf[0] != id => {
-                        let mut report = [0u8; MAX_REPORT + 1];
-                        report[0] = id;
-                        report[1..=got].copy_from_slice(&buf[..got]);
-                        hid::feed_report(pipe.key, &report[..got + 1]);
+                    // A numbered report starts with the report ID; the boot
+                    // report the HID layer wants has the modifiers in byte 0
+                    // and the keycodes in bytes 2..8.
+                    let payload = boot_keyboard_payload(raw, pipe.kbd_rid);
+                    if payload.len() >= 8 {
+                        let mut boot = [0u8; 8];
+                        boot[0] = payload[0];
+                        boot[2..8].copy_from_slice(&payload[2..8]);
+                        hid::feed_report(pipe.key, &boot);
                     }
-                    _ if got > 0 => hid::feed_report(pipe.key, &buf[..got]),
-                    _ => {}
-                },
+                }
+                Kind::Mouse => hid::feed_report(pipe.key, raw),
             }
         }
     }
@@ -846,14 +1014,25 @@ fn init_controller(dev: &Dev) -> Option<Ehci> {
     }
     unsafe { core::ptr::write_volatile((op + USBSTS) as *mut u32, 0x3f) }; // ack change bits
     unsafe { core::ptr::write_volatile((op + CTRLDSSEGMENT) as *mut u32, 0) };
-    unsafe { core::ptr::write_volatile((op + PERIODICLISTBASE) as *mut u32, 0) };
+
+    // Periodic frame list: 1024 entries in one 4 KiB page.
+    let fl_pfn = frame::alloc_pages_in_range(0, 0, DMA_MAX_PFN)?;
+    let fl_pa = ((fl_pfn as u64) << 12) as u32;
+    let fl_va = p2v(fl_pa as u64);
+    for i in 0..FRAMES {
+        unsafe { core::ptr::write_volatile((fl_va as *mut u32).add(i), LIST_END) };
+    }
+    unsafe { core::ptr::write_volatile((op + PERIODICLISTBASE) as *mut u32, fl_pa) };
     unsafe { core::ptr::write_volatile((op + ASYNCLISTADDR) as *mut u32, async_qh) };
 
     let ctrl = Ehci {
         op,
         ports,
         ctrl_qh,
+        periodic: fl_pa,
         pool: SpinLock::new(Pool::new()?),
+        int_pool: SpinLock::new(Pool::new()?),
+        sched: SpinLock::new(Vec::new()),
         transport: 0,
         next_addr: core::sync::atomic::AtomicU8::new(1),
         hid: SpinLock::new(Vec::new()),
@@ -862,7 +1041,7 @@ fn init_controller(dev: &Dev) -> Option<Ehci> {
     // connect (ehci_run: CMD_RUN, then CONFIGFLAG, then wait for HCHalted=0).
     // The ports are not routed to companions on this chipset, and the devices
     // need EHCI plus the hub TT.
-    unsafe { core::ptr::write_volatile((op + USBCMD) as *mut u32, CMD_RUN | CMD_ASE) };
+    unsafe { core::ptr::write_volatile((op + USBCMD) as *mut u32, CMD_RUN | CMD_ASE | CMD_PSC) };
     let ps_before = unsafe { core::ptr::read_volatile((op + PORTSC1) as *const u32) };
     unsafe { core::ptr::write_volatile((op + CONFIGFLAG) as *mut u32, FLAG_CF) };
     delay_ms(5);
