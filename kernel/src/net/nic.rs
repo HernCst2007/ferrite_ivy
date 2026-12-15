@@ -41,6 +41,7 @@ pub fn first() -> Option<&'static dyn Nic> { NICS.lock().first().copied() }
 pub fn probe(cmdline: &str) {
     crate::virtio_net::probe(cmdline);
     crate::igc::probe(cmdline);
+    crate::r8168::probe(cmdline);
 }
 
 /// Where a frame's TCP/UDP header and checksum sit, for offload descriptors.
