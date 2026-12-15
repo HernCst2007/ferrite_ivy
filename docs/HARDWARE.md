@@ -70,8 +70,9 @@ O que funciona:
 - **Teclado PS/2 (i8042)**: o driver em `kernel/src/arch/ps2.rs` converte os
   scancodes set 1 e alimenta o console TTY; as teclas aparecem na tela
   (fbcon) e no serial. O `/init` ecoa cada linha (`ferrite-init: got: hi`).
-- **Mouse PS/2**: vira um evdev (`/dev/input/eventN`, `PS/2 Generic Mouse`) e o
-  `/init` imprime `mouse dx=.. dy=.. btn=..` a cada evento.
+- **Mouse PS/2**: vira um evdev (`/dev/input/eventN`, `PS/2 Generic Mouse`). O
+  `/init` nao le o mouse: o console nao redesenha a linha, entao um evento
+  impresso durante a digitacao quebraria a linha ecoada.
 - **Teclado e mouse USB (EHCI)**: o driver em `kernel/src/usb/ehci.rs` agenda o
   endpoint de interrupcao de cada HID na lista periodica do EHCI (splits para
   dispositivos full-speed atras do transaction translator do hub) e alimenta o
@@ -79,6 +80,14 @@ O que funciona:
   `usb-kbd`/`usb-mouse`.
 - **Boot sem ninguem digitando**: apos 30 s sem entrada o `/init` sai com
   status 0 e o kernel desliga limpo (`QEMU_EXIT=1`).
+
+O console e' a unica saida do `/init`: o prompt, o eco e a linha
+(`ferrite-init> hi` / `ferrite-init: got: hi`) saem na tela e no serial. Por
+isso nada mais e escrito no console durante a digitacao -- nem o mouse, nem os
+dumps por report do USB. Para ver esses dumps (diagnostico USB), acrescente
+`ferrite.verbose` em `EFI\ferrite\CMDLINE.TXT` dentro da imagem FAT16 e
+regrave o pendrive; a linha de comando tambem pode ser trocada no boot pelo
+loader.
 
 Limites conhecidos:
 
@@ -99,6 +108,8 @@ powershell -File scripts\windows\boot.ps1 -Cpu IvyBridge -Initrd build\initramfs
 powershell -File scripts\windows\boot.ps1 -Cpu max -Kernel target\x86_64-unknown-none\release\ferrite -Initrd build\initramfs.cpio -Until "init exited"
 # video evidence (fbcon is opt-in, hence -Append):
 powershell -File scripts\windows\boot.ps1 -Cpu IvyBridge -Initrd build\initramfs.cpio -Append "console=ttyS0 fbcon" -Until "USERSPACE" -Shot build\fb.ppm
+# digitacao intacta com mouse USB + teclado USB (e dumps HID so no verbose):
+powershell -File scripts\windows\usb-terminal.ps1
 ```
 
 Expected serial: `initramfs: 1 entries`, `ferrite-init: hello from Linux ABI`,

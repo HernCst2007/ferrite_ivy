@@ -827,7 +827,9 @@ impl Ehci {
         let remaining = ((token >> 16) & 0x7fff) as usize;
         let got = pipe.intr.maxpkt.saturating_sub(remaining);
         let toggle = token & QTD_TOGGLE != 0;
-        if pipe.dumps > 0 {
+        // Per-report dumps are diagnostics: on the console they land in the
+        // middle of the line being typed, so they need ferrite.verbose.
+        if pipe.dumps > 0 && crate::klog::is_verbose() {
             crate::println!(
                 "usb-ehci: hid dev={} complete token={:#010x} got={}",
                 pipe.dev.addr, token, got
@@ -868,7 +870,7 @@ impl Ehci {
         for pipe in pipes.iter_mut() {
             let Some(got) = self.poll_interrupt(pipe) else { continue };
             let raw = unsafe { core::slice::from_raw_parts(pipe.intr.buf_va as *const u8, got) };
-            if pipe.dumps > 0 {
+            if pipe.dumps > 0 && crate::klog::is_verbose() {
                 pipe.dumps -= 1;
                 crate::println!(
                     "usb-ehci: hid dev={} got={} raw={:02x?}",
