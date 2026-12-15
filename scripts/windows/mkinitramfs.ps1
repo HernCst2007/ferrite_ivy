@@ -18,22 +18,28 @@ if ($LASTEXITCODE -ne 0) { throw "init compile failed" }
 # NOTE: no Invoke-Expression/string-built command lines here: a quoted
 # linker path plus "-flavor gnu" made PowerShell split the line and
 # report "Token '-flavor' unexpected". Call the executables directly.
+# libcore is linked (not a third-party dependency, it ships with the pinned
+# toolchain) so the bounds/slice-check panic entries resolve; --gc-sections
+# keeps only the panicking objects the shell can actually reach.
+$CoreDir = & $Tc --print target-libdir --target x86_64-unknown-linux-gnu
+$Core = (Get-ChildItem (Join-Path $CoreDir "libcore-*.rlib") | Select-Object -First 1).FullName
+if (-not $Core) { throw "libcore rlib not found for x86_64-unknown-linux-gnu" }
 if (Get-Command ld.lld -ErrorAction SilentlyContinue) {
-    & ld.lld -static -nostdlib -e _start -o $Init $Obj
+    & ld.lld -static -nostdlib --gc-sections -e _start -o $Init $Obj $Core
 } else {
     $cand = Join-Path (& $Tc --print sysroot) "lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe"
     if (-not (Test-Path $cand)) { throw "rust-lld not found: rustup component add llvm-tools --toolchain nightly-2026-10-11" }
-    & $cand -flavor gnu -static -nostdlib -e _start -o $Init $Obj
+    & $cand -flavor gnu -static -nostdlib --gc-sections -e _start -o $Init $Obj $Core
 }
 if ($LASTEXITCODE -ne 0) { throw "init link failed" }
 
-function Newc-Entry([string]$Name, [uint32]$Mode, [byte[]]$Body) {
+function Newc-Entry([string]$Name, [uint32]$Mode, [byte[]]$Body, [uint32]$Ino = 1) {
     $NameBytes = [Text.Encoding]::ASCII.GetBytes($Name + "`0")
     $ms = New-Object IO.MemoryStream
     # 070701 + 13 fields of 8 hex digits: ino mode uid gid nlink mtime filesize
     # devmajor devminor rdevmajor rdevminor namesize check
     $fields = @(
-        1,                       # ino
+        $Ino,                    # ino
         $Mode,                   # mode
         0, 0, 1, 0, $Body.Length,# uid gid nlink mtime filesize
         0, 0, 0, 0,              # devmajor devminor rdevmajor rdevminor
@@ -50,8 +56,14 @@ function Newc-Entry([string]$Name, [uint32]$Mode, [byte[]]$Body) {
 
 $initBytes = [IO.File]::ReadAllBytes($Init)
 $out = New-Object IO.MemoryStream
-$e1 = Newc-Entry "init" 0x81ED $initBytes   # S_IFREG | 0755
+$e1 = Newc-Entry "init" 0x81ED $initBytes 1   # S_IFREG | 0755
 $out.Write($e1, 0, $e1.Length)
+# /bin/sh is the same binary: the shell resolves it through PATH, so running
+# it starts a nested shell and exercises clone/execve/wait4 end to end.
+$bin = Newc-Entry "bin" 0x41ED ([byte[]]@()) 2   # S_IFDIR | 0755
+$out.Write($bin, 0, $bin.Length)
+$sh = Newc-Entry "bin/sh" 0x81ED $initBytes 3
+$out.Write($sh, 0, $sh.Length)
 $e2 = Newc-Entry "TRAILER!!!" 0 ([byte[]]@())
 $out.Write($e2, 0, $e2.Length)
 [IO.File]::WriteAllBytes((Join-Path $BuildDir "initramfs.cpio"), $out.ToArray())

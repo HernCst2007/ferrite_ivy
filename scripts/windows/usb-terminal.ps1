@@ -4,7 +4,7 @@
 # Case 1 (default command line): the console shows the typed line verbatim:
 #   - no "mouse dx=" from the init
 #   - no per-report "usb-ehci: hid dev=N ..." dumps
-#   - the keyboard still works ("got: hi")
+#   - the keyboard still works ("which sh" -> /bin/sh)
 # Case 2 (ferrite.verbose): the HID dumps stay available for debugging.
 param(
     [string]$Kernel = "target\x86_64-unknown-none\release\ferrite",
@@ -24,12 +24,12 @@ function Check([string]$name, [bool]$ok, [string]$detail) {
 }
 
 # --- case 1: default command line ---
-& powershell -NoProfile -File $Boot -Cpu IvyBridge -Kernel $Kernel -Initrd $Initrd -Append "console=ttyS0" -Until "USERSPACE" -Hmp "sendkey h;mouse_move 20 10;sendkey i;sendkey ret;sendkey q;sendkey ret" -Then "got: hi" -QemuExtra $Usb -TimeoutSec $TimeoutSec *> build\usb-terminal-1.log
+& powershell -NoProfile -File $Boot -Cpu IvyBridge -Kernel $Kernel -Initrd $Initrd -Append "console=ttyS0" -Until "USERSPACE" -Hmp "sendkey w;mouse_move 20 10;sendkey h;sendkey i;sendkey c;sendkey h;sendkey spc;sendkey s;sendkey h;sendkey ret;sendkey q;sendkey ret" -Then "bin/sh" -QemuExtra $Usb -TimeoutSec $TimeoutSec *> build\usb-terminal-1.log
 $log = Get-Content build\last-serial.log -Raw -ErrorAction SilentlyContinue
 if (-not $log) { $log = "" }
 Check "serial log captured" ($log.Length -gt 0) "no serial log"
-Check "typed line intact" ($log -match "ferrite-init> hi") "the echoed line was broken"
-Check "init got the line" ($log -match "got: hi") "no got: hi"
+Check "typed line intact" ($log -match "ferrite-init> which sh") "the echoed line was broken"
+Check "PATH resolved the command" ($log -match "/bin/sh") "which sh failed"
 Check "no mouse output" ($log -notmatch "mouse dx=") "the init still prints the mouse"
 Check "no per-report HID dump" ($log -notmatch "usb-ehci: hid dev=\d+ got=") "raw HID dumps on the console"
 Check "no per-report completion dump" ($log -notmatch "complete token=") "completion dumps on the console"

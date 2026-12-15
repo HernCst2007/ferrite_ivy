@@ -62,14 +62,15 @@ do binario.
 Teste antes de gravar no pendrive (OVMF, igual ao firmware da placa):
 
 ```powershell
-powershell -File scripts\windows\boot-iso.ps1 -Until "USERSPACE" -Hmp "sendkey h;sendkey i;sendkey ret" -Then "got: hi"
+powershell -File scripts\windows\boot-iso.ps1 -Until "USERSPACE" -Hmp "sendkey w;sendkey h;sendkey i;sendkey c;sendkey h;sendkey spc;sendkey s;sendkey h;sendkey ret" -Then "bin/sh"
 ```
 
 O que funciona:
 
 - **Teclado PS/2 (i8042)**: o driver em `kernel/src/arch/ps2.rs` converte os
   scancodes set 1 e alimenta o console TTY; as teclas aparecem na tela
-  (fbcon) e no serial. O `/init` ecoa cada linha (`ferrite-init: got: hi`).
+  (fbcon) e no serial. O `/init` e' um pequeno shell (`docs/SHELL.md`):
+  recebe a linha pronta do TTY e a executa (`which sh` responde `/bin/sh`).
 - **Mouse PS/2**: vira um evdev (`/dev/input/eventN`, `PS/2 Generic Mouse`). O
   `/init` nao le o mouse: o console nao redesenha a linha, entao um evento
   impresso durante a digitacao quebraria a linha ecoada.
@@ -78,11 +79,11 @@ O que funciona:
   dispositivos full-speed atras do transaction translator do hub) e alimenta o
   `evdev` (`EHCI HID Keyboard`, `EHCI HID Mouse`); validado no QEMU com
   `usb-kbd`/`usb-mouse`.
-- **Boot sem ninguem digitando**: apos 30 s sem entrada o `/init` sai com
-  status 0 e o kernel desliga limpo (`QEMU_EXIT=1`).
+- **Boot sem ninguem digitando**: apos 5 minutos sem entrada o `/init` sai
+  com status 0 e o kernel desliga limpo (`QEMU_EXIT=1`); `q` sai na hora.
 
-O console e' a unica saida do `/init`: o prompt, o eco e a linha
-(`ferrite-init> hi` / `ferrite-init: got: hi`) saem na tela e no serial. Por
+O console e' a unica saida do `/init`: o prompt, o eco e a saida dos
+comandos (`ferrite-init> which sh` / `/bin/sh`) saem na tela e no serial. Por
 isso nada mais e escrito no console durante a digitacao -- nem o mouse, nem os
 dumps por report do USB. Para ver esses dumps (diagnostico USB), acrescente
 `ferrite.verbose` em `EFI\ferrite\CMDLINE.TXT` dentro da imagem FAT16 e
